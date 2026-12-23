@@ -34,6 +34,7 @@
 - CI writes data through all eight apps, backs up, restores and reads it back, checks every SQLite database in the archive, and interrupts a backup halfway (SIGTERM and SIGKILL).
 
 ### Upgrading
+- **PatFixIt moved from `patfixit-public` to `patfixit-homelab`**, now the only maintained repository. Its history starts fresh, so `git pull` in an old clone doesn't work: clone the new one into its own folder. Don't delete the old folder if it holds `data/`, because your apps and passwords are in there.
 - Backups now cause short downtime for the apps above. While Nginx Proxy Manager is copied, every site behind it is unreachable.
 - Backups need more temporary space in `backups/`: as much as these apps' folders take together. A backup that doesn't fit stops before touching any app.
 - Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly script gets the change.
