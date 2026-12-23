@@ -460,6 +460,10 @@ EOF
     vols "/var/run/docker.sock:/var/run/docker.sock:ro" "socket:${APP_SOCKET%/*}"
     service_limits
 }
+drop_unused_proxy() {  # drop_unused_proxy NAME -> Compose keeps the proxy's container after it's gone from the file (its volume stays)
+    case "$1" in homarr|homepage|dozzle|glances) ;; *) return 0 ;; esac
+    grep -qs "container_name: patfixit_$1_socket" "$DATA/$1/docker-compose.yml" || docker rm -f "patfixit_$1_socket" >/dev/null 2>&1 || true
+}
 REPORT_ONLY_LABEL="com.centurylinklabs.watchtower.monitor-only"   # Watchtower reports new images of this container, but doesn't install them
 REPORT_ONLY=false   # set by write_compose
 
@@ -1636,8 +1640,7 @@ deploy_app() {
     [[ -f "$file.previous" ]] && keep_edited_compose "$file.previous" "$file"
     if (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1); then
         record_app "$name" "$port"
-        # Compose leaves the proxy running after it's gone from the file (its volume stays)
-        case "$name" in homarr|homepage|dozzle|glances) uses_socket_proxy "$name" || docker rm -f "patfixit_${name}_socket" >/dev/null 2>&1 ;; esac
+        drop_unused_proxy "$name"
         if ! stays_up "$name"; then
             error "❌ $name started but keeps crashing. Its last log lines:"
             show_crash_log "$name"
@@ -2686,6 +2689,7 @@ restore_run() {
         warn "   Previous data is in $old"
         return 1
     fi
+    for name in $(deployed_apps); do drop_unused_proxy "$name"; done   # a backup from before the proxies
     log "✅ Restored $(basename "$file"). Previous data kept in $old"
 }
 

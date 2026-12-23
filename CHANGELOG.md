@@ -17,6 +17,7 @@
 - The scheduled health check doesn't raise an alert for an app that a running backup has taken offline.
 - **An interrupted `restore` left half-restored data and stopped apps**, for example after Ctrl-C or a lost SSH session. The previous data is now put back and the apps are started again.
 - `restore` left every app stopped when the paths in a compose file couldn't be updated. It now puts the previous data back and starts them.
+- Restoring a backup from before this version brings back the direct Docker socket for Homarr, Homepage, Dozzle and Glances, until you deploy them again. `restore` removes the proxies they no longer use, so `health` doesn't report them.
 - `restore` names the apps that aren't in the backup, because they were installed later. They are stopped and no longer listed.
 - **The logs in `logs/` grew without limit.** A log over 5 MB is now moved to `.1`, and three older ones are kept. This runs with every command that needs `sudo`, the nightly backup and the scheduled health check.
 
