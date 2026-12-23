@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 20.0.0
+
+### Security
+- **Homarr, Homepage, Dozzle and Glances could control Docker**, which is equivalent to root on the server. Each now gets a [filtered Docker socket](docs/DOCKER-SOCKET.md) through a proxy of its own, and can no longer change anything or take files out of containers. Homarr and Homepage can't read other containers' passwords or logs either. Dozzle and Glances still can read the passwords, because they need the container details. `SOCKET_PROXY=false` switches it off.
 
 ### Fixed
 - **Apps with their own database were copied while it was being written**, so a backup could hold a copy that doesn't open. Before the archive is made, PatFixIt now takes a consistent copy of Vaultwarden, Nextcloud, Uptime Kuma, Home Assistant, Activepieces, Nginx Proxy Manager, Paperless and Homarr, one at a time, in manual and nightly backups:
@@ -14,7 +17,9 @@
 - The scheduled health check doesn't raise an alert for an app that a running backup has taken offline.
 - **An interrupted `restore` left half-restored data and stopped apps**, for example after Ctrl-C or a lost SSH session. The previous data is now put back and the apps are started again.
 - `restore` left every app stopped when the paths in a compose file couldn't be updated. It now puts the previous data back and starts them.
+- Restoring a backup from before this version brings back the direct Docker socket for Homarr, Homepage, Dozzle and Glances, until you deploy them again. `restore` removes the proxies they no longer use, so `health` doesn't report them.
 - `restore` names the apps that aren't in the backup, because they were installed later. They are stopped and no longer listed.
+- **The logs in `logs/` grew without limit.** A log over 5 MB is now moved to `.1`, and three older ones are kept. This runs with every command that needs `sudo`, the nightly backup and the scheduled health check.
 
 ### Added
 - **`update --check`** shows what `update` would change, and whether a backup would be made first. It pulls and changes nothing.
@@ -32,20 +37,26 @@
 - `diagnose` points out apps that an interrupted backup left offline.
 - CI restores a real Postgres from an age copy and from a gpg copy.
 - CI writes data through all eight apps, backs up, restores and reads it back, checks every SQLite database in the archive, and interrupts a backup halfway (SIGTERM and SIGKILL).
+- CI runs the four apps on their filtered sockets, on x86 and ARM64: what they need works, also after restarts of the proxies and of Docker, and 20 kinds of other requests per app are refused.
 
 ### Upgrading
 - **PatFixIt moved from `patfixit-public` to `patfixit-homelab`**, now the only maintained repository. Its history starts fresh, so `git pull` in an old clone doesn't work: clone the new one into its own folder. Don't delete the old folder if it holds `data/`, because your apps and passwords are in there.
+- **Homarr can no longer start, stop, restart or remove containers, or show their logs**, from the next time you deploy it. Dozzle can no longer show disk usage, or network and volume details. Homepage with a `docker.yaml` of your own needs one changed line; the deploy tells you. Until you deploy them, these apps keep the direct Docker socket.
 - Backups now cause short downtime for the apps above. While Nginx Proxy Manager is copied, every site behind it is unreachable.
 - Backups need more temporary space in `backups/`: as much as these apps' folders take together. A backup that doesn't fit stops before touching any app.
-- Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly script gets the change.
+- Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly backup and health check scripts get the changes.
 - **`AUTO_UPDATE=true`?** Redeploy your apps once (`sudo ./patfixit.sh deploy <app>`), so Watchtower sees that it may only report them. `diagnose` lists the ones that still need it. Update them with `sudo ./patfixit.sh update`.
 - The first `update` after this makes a new backup, because older backups don't say how each app was copied.
 - `update` can take longer and take apps offline for a moment, for the backup.
 - `restore` stops at an option it doesn't know. Before, extra words were ignored.
 
 ### Not tested
+- How Homarr's and Dozzle's pages look without the features they lost (CI asks the apps directly, not through a browser), and Docker Swarm.
+- The filtered sockets after a power loss or reboot (CI restarts Docker instead), with rootless Docker, or with SELinux. If Glances ever shows no containers after a reboot, `sudo docker restart patfixit_glances` makes it look again.
+- An existing Homarr with its own data moving to the filtered socket (CI moves Dozzle back and forth).
 - A real Raspberry Pi. A Pi 5 uses 16 KB memory pages, the ARM64 server in CI 4 KB.
 - The migration plans, and Watchtower's nightly schedule (CI runs it once, by hand).
+- Log rotation by cron on a real server (the scripts that cron runs are tested directly).
 - A power loss during a backup (CI kills the process instead), a large Nextcloud library, and Homarr through its own interface (its database is tested directly).
 - An encrypted copy on a real NAS or USB share (CI uses a local folder), keys on a hardware token, and gpg keys with a passphrase.
 
