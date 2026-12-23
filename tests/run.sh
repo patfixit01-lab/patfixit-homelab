@@ -903,6 +903,9 @@ t "socket: Homepage says when its docker.yaml needs the new path" 'mkdir -p "$DA
 t "socket: Homepage is quiet about an unused docker.yaml" 'mkdir -p "$DATA/homepage/config"; printf "# my-docker:\n#   socket: /var/run/docker.sock\n" > "$DATA/homepage/config/docker.yaml"; out=$(deploy_many homepage 2>&1); [[ "$out" != *"docker.yaml"* ]]'
 t "socket: the proxies count as the app's helpers" 'out=$(app_helpers dozzle "$(printf "patfixit_dozzle\npatfixit_dozzle_socket\n")"); [[ "$out" == dozzle_socket ]]'
 
+t "socket: restoring a backup from before the proxies removes only the proxy it no longer has" 'SOCKET_PROXY=false; deploy_many dozzle >/dev/null 2>&1; SOCKET_PROXY=true; deploy_many homepage >/dev/null 2>&1; backup_now >/dev/null 2>&1; b=$(list_backups | head -n 1)
+    deploy_many dozzle >/dev/null 2>&1; : > "$FAKE_LOG"; restore_backup "$b" >/dev/null 2>&1 && [[ "$(grep -E "docker (rm|volume)" "$FAKE_LOG")" == "docker rm -f patfixit_dozzle_socket" ]] || { echo "removed: $(grep "docker rm" "$FAKE_LOG")"; exit 1; }'
+
 # --- log rotation
 RL='L=$LOG_DIR; LOG_MAX_KB=1; big() { head -c 2000 /dev/zero | tr "\0" "${2:-x}" > "$L/$1"; }; first() { head -c 1 "$L/$1"; }; '
 t "logs: every log over the limit is moved aside, small ones stay" "$RL"'big backup.log b; big health.log h; echo small > "$L/patfixit.log"; rotate_logs; [[ $(first backup.log.1)$(first health.log.1) == bh && -f $L/backup.log && ! -s $L/backup.log && $(cat "$L/patfixit.log") == small && ! -e $L/patfixit.log.1 ]]'
