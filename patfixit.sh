@@ -159,7 +159,7 @@ app homeassistant ghcr.io/home-assistant/home-assistant:stable      8123  8123  
 app activepieces  activepieces/activepieces:latest                  8032  80    automation    "Workflow automation"
 # Communication
 app ntfy          binwiederhier/ntfy:latest                         8087  80    communication "Push notifications"
-app rustdesk      rustdesk/rustdesk-server:latest                   21116 21116 communication "Remote desktop ID server (hbbs)"
+app kuku-relay    ghcr.io/kukuvm/kuku-relay:v0.1.9.042              17690 17690 communication "Relay for KuKu Remote (remote desktop)"   # fixed: new releases almost daily
 # Maintenance
 app watchtower    nickfedor/watchtower:latest                       -     -     maintenance   "Nightly automatic image updates"
 # Metrics (optional extras)
@@ -184,10 +184,10 @@ declare -A APP_NEEDS=([paperless]="redis")
 # are never moved: a deploy stops when one is taken, and no other app is ever given one.
 declare -A APP_FIXED_PORTS=(
     [wazuh]="1514/tcp 55000/tcp"
-    [rustdesk]="21115/tcp 21116/udp 21118/tcp"
+    [kuku-relay]="17690/udp"
     [nginx-proxy-manager]="80/tcp 443/tcp"   # routers forward these, and Let's Encrypt calls back on 80
 )
-FIXED_MAIN_APPS=" wazuh rustdesk "   # the main port of these can't move either
+FIXED_MAIN_APPS=" wazuh kuku-relay "   # the main port of these can't move either
 
 # Images that change with the host or with what's already installed
 HOMARR_LEGACY_IMAGE="ghcr.io/ajnart/homarr:latest"   # 0.x, archived; kept only for existing installs
@@ -314,6 +314,10 @@ apps_in() {  # apps_in CATEGORY... -> prints app names
 
 is_known_app() { [[ -n "${1:-}" && -n "${APP_IMAGE[$1]:-}" ]]; }
 
+# No longer in the catalog. A new one can't be deployed; an existing one keeps its own compose file and still works
+RETIRED_APPS=" rustdesk "
+is_retired_app() { [[ -n "${1:-}" && "$RETIRED_APPS" == *" $1 "* && -f "$DATA/$1/docker-compose.yml" ]]; }
+
 is_managed_app() {  # deployed now, or removed with its data kept. Guards every rm -rf "$DATA/<name>"
     [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1
     [[ -n "$(app_port_of "$1")" || -f "$DATA/$1/docker-compose.yml" ]]
@@ -321,8 +325,11 @@ is_managed_app() {  # deployed now, or removed with its data kept. Guards every 
 
 check_app_names() {  # check_app_names APP... -> reports every unknown name at once
     local name bad=()
-    for name in "$@"; do is_known_app "$name" || bad+=("'$name'"); done
-    [[ ${#bad[@]} -eq 0 ]] || { error "❌ Unknown app: ${bad[*]} (see: $0 list)"; return 1; }
+    for name in "$@"; do is_known_app "$name" || is_retired_app "$name" || bad+=("'$name'"); done
+    [[ ${#bad[@]} -gt 0 ]] || return 0
+    error "❌ Unknown app: ${bad[*]} (see: $0 list)"
+    [[ " ${bad[*]} " != *" 'rustdesk' "* ]] || error "   rustdesk is no longer in the catalog. For remote desktop: kuku-relay or guacamole."
+    return 1
 }
 
 with_needed_apps() {  # with_needed_apps APP... -> the same apps, with requirements first
@@ -379,6 +386,10 @@ app_env() {
             # Report new images only, unless AUTO_UPDATE=true: unreviewed :latest images shouldn't go live overnight
             [[ "$AUTO_UPDATE" == true ]] || env_line WATCHTOWER_MONITOR_ONLY "true"
             env_line WATCHTOWER_SCHEDULE "0 0 4 * * *" ;;
+        kuku-relay)
+            # Private mode: without it, or with an enroll token, the relay would serve the developer's public network
+            env_line RELAY_MODE "self-hosted" RELAY_AUTO_UPDATE "false" RELAY_PUBLIC_IP "$SERVER_IP"
+            env_line KUKU_RELAY_KEY "$(get_secret KUKU_RELAY_KEY)" ;;
         grafana)      env_line GF_SECURITY_ADMIN_PASSWORD "$(get_secret GRAFANA_ADMIN_PASSWORD)" ;;
         postgres)
             env_line POSTGRES_PASSWORD "$(get_secret POSTGRES_PASSWORD)"
@@ -507,7 +518,7 @@ app_opts() {
         homeassistant) vols "$d/config:/config" "/etc/localtime:/etc/localtime:ro" ;;
         activepieces) vols "$d/data:/root/.activepieces" ;;
         ntfy)         echo "    command: serve"; vols "$d/cache:/var/cache/ntfy" "$d/etc:/etc/ntfy" ;;
-        rustdesk)     echo "    command: hbbs"; vols "$d/data:/root" ;;
+        kuku-relay)   printf '    read_only: true\n    cap_drop: [ALL]\n    security_opt: ["no-new-privileges:true"]\n' ;;
         watchtower)   vols "$sock" ;;
         grafana)      echo "    user: \"$PUID:$PGID\""; vols "$d/data:/var/lib/grafana" ;;
         cadvisor)     vols "/:/rootfs:ro" "/var/run:/var/run:ro" "/sys:/sys:ro" "/var/lib/docker/:/var/lib/docker:ro" "/dev/disk/:/dev/disk:ro" ;;
@@ -1420,7 +1431,7 @@ write_compose() {
                         case "$name" in
                             wazuh)    ports "$bind:1514:1514" "$ADMIN_BIND:$WAZUH_API_PORT:55000" ;;
                             nginx-proxy-manager) ports "$PROXY_BIND:80:80" "$PROXY_BIND:443:443" ;;
-                            rustdesk) ports "$bind:21115:21115" "$bind:21116:21116/udp" "$bind:21118:21118" ;;   # NAT test and websocket
+                            kuku-relay) ports "$bind:$port:$internal/udp" ;;
                         esac
                     fi
                     echo "    environment:"
@@ -1528,6 +1539,10 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
                 warn "   ⚠️ Homepage no longer gets the direct Docker socket. In $DATA/homepage/config/docker.yaml,"
                 warn "      change /var/run/docker.sock to $APP_SOCKET, then: docker restart patfixit_homepage"
             fi ;;
+        kuku-relay)
+            info "   ℹ️ In the KuKu Remote app, add your own relay: $SERVER_IP, port $(app_port_of "$1")."
+            info "      Its access key is KUKU_RELAY_KEY in $CREDS_FILE. The relay also writes it to its own log."
+            warn "   ⚠️ Keep it on your network or a VPN: don't forward this port on your router." ;;
         duplicati)
             info "   ℹ️ Password: DUPLICATI_PASSWORD in $CREDS_FILE. It is set again on every start, so"
             info "      one changed in Duplicati's own settings doesn't last." ;;
@@ -1539,7 +1554,7 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
 # the image doesn't undo that; only a backup does. So before an app with data gets another image, there
 # must be a backup of it from the last 24 hours that passes verify-backup. Otherwise one is made.
 # These apps keep nothing worth restoring. Every other app needs the backup, so a new one is covered too.
-NO_DATABASE_APPS=" it-tools dozzle glances homepage cadvisor watchtower filerise "
+NO_DATABASE_APPS=" it-tools dozzle glances homepage cadvisor watchtower filerise kuku-relay "
 GATE_VERIFIED=""     # backup that passed verify-backup in this run
 GATE_FAILED=false    # a new backup didn't help: don't try again for every app
 BACKUP_MAX_AGE_MIN=1440
@@ -1606,8 +1621,20 @@ keep_old_images() {  # keep_old_images SAVED... -> the pulled image must not go 
     for s in "$@"; do IFS='|' read -r cname ref img <<< "$s"; docker tag "$img" "$ref" >/dev/null 2>&1 || true; done
 }
 
+redeploy_retired() {  # redeploy_retired NAME -> newest image, with the compose file it already has
+    local name=$1 dir="$DATA/$1" port
+    port=$(app_port_of "$name"); port=${port:-$(saved_port "$name")}
+    info "🚀 Redeploying $name (no longer in the catalog, so its settings stay as they are)..."
+    (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1) || warn "⚠️ Could not pull the image for $name — trying a cached copy"
+    (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1) || { error "❌ $name failed to start — details in $LOG_FILE"; return 1; }
+    record_app "$name" "${port:--}"
+    stays_up "$name" || { error "❌ $name started but keeps crashing. Its last log lines:"; show_crash_log "$name"; return 1; }
+    log "✅ $name is running"
+}
+
 deploy_app() {
     local name=$1
+    if is_retired_app "$name"; then redeploy_retired "$name"; return; fi
     is_known_app "$name" || { error "❌ Unknown app: $name (see: $0 list)"; return 1; }
     pin_ok "$name" || return 1
     thermal_guard
@@ -1688,6 +1715,7 @@ image_download_kb() {  # image_download_kb IMAGE -> compressed KB of its layers 
 
 deploy_need_gb() {  # deploy_need_gb NAME -> GB that must be free before deploying NAME
     local img kb factor
+    if is_retired_app "$1"; then echo "$MIN_FREE_GB"; return 0; fi
     img=$(app_image "$1")
     # Already here: a pull only fetches changed layers, and the old version is removed right after
     if docker image inspect "$img" >/dev/null 2>&1; then echo "$MIN_FREE_GB"; return 0; fi
@@ -3461,7 +3489,8 @@ APPS THAT NEED EXTRA SETUP
   guacamole deploys 3 containers (web, guacd, Postgres). Log in as guacadmin
             with GUACAMOLE_ADMIN_PASSWORD from the passwords file.
   scrutiny  needs your disks passed in (edit its docker-compose.yml).
-  rustdesk  this is only the ID server (hbbs); add a relay (hbbr) if needed.
+  kuku-relay  only passes connections on; install KuKu Remote on your devices.
+            Its key is KUKU_RELAY_KEY in the passwords file.
 EOF
 }
 

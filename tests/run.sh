@@ -557,9 +557,9 @@ t "port: other address isn't a conflict for a saved port" "$P"'echo dozzle:8888 
 t "port: two apps never get the same one"  "$P"'a=$(get_port one 9100); b=$(get_port two 9100); [[ $a == 9100 && $b == 9101 ]]'
 t "port: listener forms are understood"    "$P"'L="tcp [::]:81"; port_in_use 81 tcp 127.0.0.1 && ! port_in_use 81 udp && ! port_in_use 8 && L="udp 127.0.0.53%lo:53" && port_in_use 53 udp && ! port_in_use 53 tcp'
 t "port: no free port left is an error"    "$P"'port_in_use() { return 0; }; ! get_port demo 65530 2>/dev/null && [[ ! -s "$PORTS_FILE" ]]'
-t "port: fixed ports are never handed out" "$P"'[[ $(get_port demo 1514) == 1516 && $(get_port demo2 21115) == 21117 ]]'
+t "port: fixed ports are never handed out" "$P"'[[ $(get_port demo 1514) == 1516 && $(get_port demo2 17690) == 17691 ]]'
 t "port: taken fixed port stops the deploy" "$P"'L="tcp 0.0.0.0:1514"; OWN=siem; ! out=$(deploy_many wazuh 2>&1) && [[ "$out" == *"needs port 1514/tcp"*"container siem"* && ! -d $DATA/wazuh && ! -s "$PORTS_FILE" ]]'
-t "port: rustdesk checks UDP separately"   "$P"'L="udp 0.0.0.0:21116"; ! check_fixed_ports rustdesk 2>/dev/null && L="udp 0.0.0.0:21115" && check_fixed_ports rustdesk'
+t "port: kuku-relay checks UDP separately" "$P"'L="udp 0.0.0.0:17690"; ! check_fixed_ports kuku-relay 2>/dev/null && L="udp 0.0.0.0:17691" && check_fixed_ports kuku-relay'
 t "port: redeploy with fixed ports works"  "$P"'deploy_many wazuh >/dev/null 2>&1; L="tcp 0.0.0.0:1514
 tcp 0.0.0.0:1515
 tcp 127.0.0.1:55000"; OWN=patfixit_wazuh; deploy_many wazuh >/dev/null 2>&1 && [[ $(app_port_of wazuh) == 1515 ]]'
@@ -905,6 +905,33 @@ t "socket: the proxies count as the app's helpers" 'out=$(app_helpers dozzle "$(
 
 t "socket: restoring a backup from before the proxies removes only the proxy it no longer has" 'SOCKET_PROXY=false; deploy_many dozzle >/dev/null 2>&1; SOCKET_PROXY=true; deploy_many homepage >/dev/null 2>&1; backup_now >/dev/null 2>&1; b=$(list_backups | head -n 1)
     deploy_many dozzle >/dev/null 2>&1; : > "$FAKE_LOG"; restore_backup "$b" >/dev/null 2>&1 && [[ "$(grep -E "docker (rm|volume)" "$FAKE_LOG")" == "docker rm -f patfixit_dozzle_socket" ]] || { echo "removed: $(grep "docker rm" "$FAKE_LOG")"; exit 1; }'
+
+# --- KuKu relay. Real relay: tests/kuku_relay.sh, in CI
+KR='mkdir -p "$DATA/kuku-relay"; write_compose kuku-relay 0.0.0.0 17690 "$DATA/kuku-relay"; f=$DATA/kuku-relay/docker-compose.yml
+    ask() { python3 -c "import re, sys, yaml; a = yaml.safe_load(open(sys.argv[1]))[\"services\"][\"kuku-relay\"]; e = a[\"environment\"]; sys.exit(0 if eval(sys.argv[2]) else 1)" "$f" "$1"; }; '
+t "kuku: private mode, no self-updates"     "$KR"'ask "e[\"RELAY_MODE\"] == \"self-hosted\" and str(e[\"RELAY_AUTO_UPDATE\"]).lower() == \"false\" and not any(\"ENROLL\" in k or \"CLOUD\" in k for k in e)"'
+t "kuku: gets a generated key that stays the same" "$KR"'k=$(grep -m1 "^KUKU_RELAY_KEY=" "$CREDS_FILE" | cut -d= -f2-); [[ ${#k} -ge 32 ]] && ask "e[\"KUKU_RELAY_KEY\"] == \"$k\"" && write_compose kuku-relay 0.0.0.0 17690 "$DATA/kuku-relay" && ask "e[\"KUKU_RELAY_KEY\"] == \"$k\""'
+t "kuku: a fixed version, TCP and UDP on 17690" "$KR"'ask "re.fullmatch(r\"ghcr.io/kukuvm/kuku-relay:v[0-9.]+\", a[\"image\"]) and sorted(a[\"ports\"]) == [\"0.0.0.0:17690:17690\", \"0.0.0.0:17690:17690/udp\"]"'
+t "kuku: no rights, no host folders, no Docker" "$KR"'ask "a[\"cap_drop\"] == [\"ALL\"] and a[\"read_only\"] is True and a[\"security_opt\"] == [\"no-new-privileges:true\"] and \"volumes\" not in a"'
+t "kuku: tells clients this server's address" "$KR"'ask "e[\"RELAY_PUBLIC_IP\"] == \"192.0.2.10\""'
+t "kuku: the deploy says where the key is, but not the key" 'out=$(deploy_many kuku-relay 2>&1); k=$(grep -m1 "^KUKU_RELAY_KEY=" "$CREDS_FILE" | cut -d= -f2-); [[ "$out" == *"KUKU_RELAY_KEY"*"$CREDS_FILE"* && "$out" != *"$k"* && "$out" == *"router"* ]]'
+t "kuku: keeps no data, so no backup is needed first" '! needs_backup kuku-relay'
+
+# --- RustDesk left the catalog: a new one can't be deployed, an existing one keeps working
+RD='mkdir -p "$DATA/rustdesk/data"; echo mykey > "$DATA/rustdesk/data/id_ed25519"; echo "rustdesk 21116" >> "$APPS_FILE"; echo "rustdesk:21116" >> "$PORTS_FILE"; f=$DATA/rustdesk/docker-compose.yml
+    printf "services:\n  rustdesk:\n    image: rustdesk/rustdesk-server:latest\n    container_name: patfixit_rustdesk\n" > "$f"; sum=$(cat "$f" "$DATA/rustdesk/data/id_ed25519" | md5sum)
+    same() { [[ "$(cat "$f" "$DATA/rustdesk/data/id_ed25519" | md5sum)" == "$sum" ]]; }; '
+t "retired: rustdesk isn't in the catalog"  '! is_known_app rustdesk && [[ " ${APP_ORDER[*]} " != *" rustdesk "* ]]'
+t "retired: a new one is refused, and the message names what to use" '! out=$(deploy_many rustdesk 2>&1) && [[ "$out" == *"rustdesk"*"kuku-relay"* && ! -d $DATA/rustdesk ]]'
+t "retired: an existing one is redeployed from its own file" "$RD"': > "$FAKE_LOG"; out=$(deploy_many rustdesk 2>&1) && [[ "$out" != *"unbound"* ]] && grep -q "compose pull" "$FAKE_LOG" && grep -q "compose up -d" "$FAKE_LOG" && same && [[ $(app_port_of rustdesk) == 21116 ]]'
+t "retired: it doesn't stop the other apps"  "$RD"'deploy_many rustdesk ntfy >/dev/null 2>&1 && [[ "$(deployed_apps | sort | xargs)" == "ntfy rustdesk" ]] && same'
+t "retired: update, urls, health and backup still know it" "$RD"'cmd_ok() { "$@" >/dev/null 2>&1 || { echo "failed: $*"; exit 1; }; }
+    cmd_ok update_app rustdesk; [[ "$(app_url rustdesk 21116)" == "http://192.0.2.10:21116" ]] || exit 1; export FAKE_STATE_rustdesk=exited; [[ "$(down_containers)" == "rustdesk exited" ]] || exit 1; unset FAKE_STATE_rustdesk
+    cmd_ok backup_now; tar -tzf "$BACKUP/$(list_backups | head -n 1)" | grep "rustdesk/data/id_ed25519" > /dev/null && same'
+t "retired: remove keeps its data, and it can come back" "$RD"'remove_app rustdesk >/dev/null 2>&1 && same && [[ -z "$(app_port_of rustdesk)" ]] && deploy_many rustdesk >/dev/null 2>&1 && same && [[ "$(app_port_of rustdesk)" == 21116 ]]'
+t "retired: migrate-store brings it back too" "$M"'eval "$(sed -n "/^deploy_many() {/,/^}/p" "$SCRIPT")"; mkdir -p "$DATA/rustdesk"; printf "services:\n  rustdesk:\n    image: rustdesk/rustdesk-server:latest\n    container_name: patfixit_rustdesk\n" > "$DATA/rustdesk/docker-compose.yml"
+    echo "rustdesk 21116" >> "$APPS_FILE"; migrate_store >/dev/null 2>&1 && [[ $(cat "$STORE") == classic && "$(deployed_apps | sort | xargs)" == "dozzle ntfy rustdesk" ]]'
+t "retired: a failed start is a failure"     "$RD"'export FAKE_CRASH=rustdesk; ! deploy_many rustdesk >/dev/null 2>&1 && same'
 
 # --- log rotation
 RL='L=$LOG_DIR; LOG_MAX_KB=1; big() { head -c 2000 /dev/zero | tr "\0" "${2:-x}" > "$L/$1"; }; first() { head -c 1 "$L/$1"; }; '
