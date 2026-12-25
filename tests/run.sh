@@ -923,7 +923,7 @@ RD='mkdir -p "$DATA/rustdesk/data"; echo mykey > "$DATA/rustdesk/data/id_ed25519
     same() { [[ "$(cat "$f" "$DATA/rustdesk/data/id_ed25519" | md5sum)" == "$sum" ]]; }; '
 t "retired: rustdesk isn't in the catalog"  '! is_known_app rustdesk && [[ " ${APP_ORDER[*]} " != *" rustdesk "* ]]'
 t "retired: a new one is refused, and the message names what to use" '! out=$(deploy_many rustdesk 2>&1) && [[ "$out" == *"rustdesk"*"kuku-relay"* && ! -d $DATA/rustdesk ]]'
-t "retired: an existing one is redeployed from its own file" "$RD"': > "$FAKE_LOG"; deploy_many rustdesk >/dev/null 2>&1 && grep -q "compose pull" "$FAKE_LOG" && grep -q "compose up -d" "$FAKE_LOG" && same && [[ $(app_port_of rustdesk) == 21116 ]]'
+t "retired: an existing one is redeployed from its own file" "$RD"': > "$FAKE_LOG"; out=$(deploy_many rustdesk 2>&1) && [[ "$out" != *"unbound"* ]] && grep -q "compose pull" "$FAKE_LOG" && grep -q "compose up -d" "$FAKE_LOG" && same && [[ $(app_port_of rustdesk) == 21116 ]]'
 t "retired: it doesn't stop the other apps"  "$RD"'deploy_many rustdesk ntfy >/dev/null 2>&1 && [[ "$(deployed_apps | sort | xargs)" == "ntfy rustdesk" ]] && same'
 t "retired: update, urls, health and backup still know it" "$RD"'cmd_ok() { "$@" >/dev/null 2>&1 || { echo "failed: $*"; exit 1; }; }
     cmd_ok update_app rustdesk; [[ "$(app_url rustdesk 21116)" == "http://192.0.2.10:21116" ]] || exit 1; export FAKE_STATE_rustdesk=exited; [[ "$(down_containers)" == "rustdesk exited" ]] || exit 1; unset FAKE_STATE_rustdesk

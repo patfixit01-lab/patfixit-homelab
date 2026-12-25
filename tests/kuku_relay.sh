@@ -28,14 +28,18 @@ check "deploy" ./patfixit.sh deploy kuku-relay
 key=$(grep -m1 '^KUKU_RELAY_KEY=' "$H/secrets/credentials.env" | cut -d= -f2-)
 health=$(curl -s -m 10 "$U/healthz"); echo "     $health"
 check "private mode, self-updates off" jq -e '.ok == true and .mode == "self_hosted" and .auto_update_enabled == false' <<< "$health"
-check "the generated key is accepted" is "$(code -H "Authorization: Bearer $key" "$U/v1/self-hosted/peers")" 200
-check "a wrong key is refused" is "$(code -H "Authorization: Bearer wrong-key-123" "$U/v1/self-hosted/peers")" 401
-check "no key is refused" is "$(code "$U/v1/self-hosted/peers")" 401
-check "the example key from its own docs is refused" is "$(code -H "Authorization: Bearer kuku_replace_with_your_key" "$U/v1/self-hosted/peers")" 401
+peers() { code ${1:+-H "Authorization: Bearer $1"} "$U/v1/self-hosted/peers"; }   # the status for this key
+wrong="wrong-$RANDOM$RANDOM"; example="kuku_replace""_with_your_key"
+check "the generated key is accepted" is "$(peers "$key")" 200
+check "a wrong key is refused" is "$(peers "$wrong")" 401
+check "no key is refused" is "$(peers)" 401
+check "the example key from its own docs is refused" is "$(peers "$example")" 401
 check "UDP answers" stun
 check "doesn't run as root" test "$(docker exec patfixit_kuku-relay id -u)" != 0
-check "becomes healthy" bash -c 'for _ in $(seq 30); do [[ "$(docker inspect -f "{{.State.Health.Status}}" patfixit_kuku-relay)" == healthy ]] && exit 0; sleep 2; done; exit 1'
-check "same key after a redeploy" bash -c './patfixit.sh deploy kuku-relay > /dev/null 2>&1; [[ "$(curl -s -o /dev/null -m 10 -w "%{http_code}" -H "Authorization: Bearer $1" http://127.0.0.1:17690/v1/self-hosted/peers)" == 200 ]]' _ "$key"
+for _ in $(seq 30); do state=$(docker inspect -f '{{.State.Health.Status}}' patfixit_kuku-relay); [[ "$state" == healthy ]] && break; sleep 2; done
+check "becomes healthy" is "$state" healthy
+check "redeploy" ./patfixit.sh deploy kuku-relay
+check "same key after the redeploy" is "$(peers "$key")" 200
 
 echo "== A RustDesk deployed by 20.0.0"
 d=$H/data/rustdesk; mkdir -p "$d/data"
