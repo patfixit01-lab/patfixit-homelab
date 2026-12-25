@@ -927,7 +927,7 @@ t "retired: an existing one is redeployed from its own file" "$RD"': > "$FAKE_LO
 t "retired: it doesn't stop the other apps"  "$RD"'deploy_many rustdesk ntfy >/dev/null 2>&1 && [[ "$(deployed_apps | sort | xargs)" == "ntfy rustdesk" ]] && same'
 t "retired: update, urls, health and backup still know it" "$RD"'cmd_ok() { "$@" >/dev/null 2>&1 || { echo "failed: $*"; exit 1; }; }
     cmd_ok update_app rustdesk; [[ "$(app_url rustdesk 21116)" == "http://192.0.2.10:21116" ]] || exit 1; export FAKE_STATE_rustdesk=exited; [[ "$(down_containers)" == "rustdesk exited" ]] || exit 1; unset FAKE_STATE_rustdesk
-    cmd_ok backup_now; tar -tzf "$BACKUP/$(list_backups | head -n 1)" | grep -q "rustdesk/data/id_ed25519" && same'
+    cmd_ok backup_now; tar -tzf "$BACKUP/$(list_backups | head -n 1)" | grep "rustdesk/data/id_ed25519" > /dev/null && same'
 t "retired: remove keeps its data, and it can come back" "$RD"'remove_app rustdesk >/dev/null 2>&1 && same && [[ -z "$(app_port_of rustdesk)" ]] && deploy_many rustdesk >/dev/null 2>&1 && same && [[ "$(app_port_of rustdesk)" == 21116 ]]'
 t "retired: migrate-store brings it back too" "$M"'eval "$(sed -n "/^deploy_many() {/,/^}/p" "$SCRIPT")"; mkdir -p "$DATA/rustdesk"; printf "services:\n  rustdesk:\n    image: rustdesk/rustdesk-server:latest\n    container_name: patfixit_rustdesk\n" > "$DATA/rustdesk/docker-compose.yml"
     echo "rustdesk 21116" >> "$APPS_FILE"; migrate_store >/dev/null 2>&1 && [[ $(cat "$STORE") == classic && "$(deployed_apps | sort | xargs)" == "dozzle ntfy rustdesk" ]]'
