@@ -5,6 +5,11 @@
 ### Added
 - `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
 
+### Fixed
+- **`deploy` left a crashing new version running.** `deploy` and the menu also fetch the newest image, but only `update` went back to the old one when that image crashed. Now both do: the previous image and compose file return, the app is reported as failed, and the backup to restore is named. A first deploy has nothing to go back to, and app data isn't rolled back.
+- `PATFIXIT_BIND` wasn't checked, so a typo ended up in the compose files. Like the other addresses, a wrong value now gives a warning and 127.0.0.1.
+- `uninstall` removed every container with `patfixit_` anywhere in its name. It now takes only names that start with it.
+
 ### Removed
 - `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.
 

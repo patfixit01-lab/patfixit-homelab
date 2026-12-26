@@ -709,6 +709,7 @@ EOF
     fi
     APP_PINS=()
     read_env_file "$ENV_FILE"
+    [[ -n "${PATFIXIT_BIND:-}" ]] && BIND_ADDR=$PATFIXIT_BIND
     local var
     for var in BIND_ADDR ADMIN_BIND DB_BIND PROXY_BIND; do
         if ! is_ipv4 "${!var}"; then
@@ -739,7 +740,6 @@ EOF
         set_config PUID "${ids[0]}"; set_config PGID "${ids[1]}"
         PUID=${ids[0]}; PGID=${ids[1]}
     fi
-    [[ -n "${PATFIXIT_BIND:-}" ]] && BIND_ADDR=$PATFIXIT_BIND
     [[ -n "${SERVER_IP_OVERRIDE:-}" ]] && SERVER_IP=$SERVER_IP_OVERRIDE
     refresh_nightly_script
     refresh_health_script
@@ -1640,7 +1640,7 @@ deploy_app() {
     thermal_guard
     check_fixed_ports "$name" || return 1
 
-    local dir="$DATA/$name" port="-" bind saved=() guarded=false
+    local dir="$DATA/$name" port="-" bind saved=() guarded=false changed=false
     if needs_backup "$name" && app_has_data "$name"; then guarded=true; fi
     bind=$(app_bind "$name")
     if [[ "${APP_INTERNAL[$name]}" != "-" ]]; then
@@ -1664,6 +1664,8 @@ deploy_app() {
         error "❌ $name was left as it was: no change of version without a verified backup"
         return 1
     fi
+    # A newer image that crashes goes back to this one, as with "update"
+    if (( ${#saved[@]} > 0 )) && images_changed "$file" "${saved[@]}"; then changed=true; cp -p "$file.previous" "$file.rollback"; fi
     [[ -f "$file.previous" ]] && keep_edited_compose "$file.previous" "$file"
     if (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1); then
         record_app "$name" "$port"
@@ -1671,13 +1673,16 @@ deploy_app() {
         if ! stays_up "$name"; then
             error "❌ $name started but keeps crashing. Its last log lines:"
             show_crash_log "$name"
-            return 1
+        else
+            rm -f -- "${file:?}.rollback"
+            log "✅ $name → $(app_url "$name" "$port")"
+            app_hint "$name"
+            return 0
         fi
-        log "✅ $name → $(app_url "$name" "$port")"
-        app_hint "$name"
-        return 0
+    else
+        error "❌ $name failed to start — details in $LOG_FILE"
     fi
-    error "❌ $name failed to start — details in $LOG_FILE"
+    if [[ "$changed" == true ]]; then mv "$file.rollback" "$file"; roll_back "$name" "${saved[@]}"; fi
     return 1
 }
 
@@ -1840,8 +1845,18 @@ rollback_app_images() {  # rollback_app_images NAME SAVED... -> 1 back on the pr
     return 2
 }
 
+roll_back() {  # roll_back NAME SAVED... -> same as rollback_app_images, and names the backup to restore if the data changed
+    local name=$1 rc
+    rollback_app_images "$@"; rc=$?
+    if needs_backup "$name" && [[ -n "$GATE_VERIFIED" ]]; then
+        warn "   The new version may already have changed its database. If $name misbehaves: sudo $0 restore $GATE_VERIFIED"
+        warn "   (that puts back every app as it was in that backup)"
+    fi
+    return "$rc"
+}
+
 update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and rolled back, 2 broken, 3 not updated (pull failed), 4 not updated (no verified backup)
-    local name=$1 dir="$DATA/$1" s cname ref img saved=() rc file="$DATA/$1/docker-compose.yml"
+    local name=$1 dir="$DATA/$1" s cname ref img saved=() file="$DATA/$1/docker-compose.yml"
     [[ -f "$file" ]] || { warn "⚠️ $name: no compose file — skipped"; return 0; }
     pin_ok "$name" || return 3
     mapfile -t saved < <(app_containers "$name")
@@ -1870,12 +1885,7 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
     show_crash_log "$name"
     mv "$file.previous" "$file"
     (( ${#saved[@]} > 0 )) || { error "   $name had no containers before the update, so there's nothing to roll back to"; return 2; }
-    rollback_app_images "$name" "${saved[@]}"; rc=$?
-    if needs_backup "$name" && [[ -n "$GATE_VERIFIED" ]]; then
-        warn "   The new version may already have changed its database. If $name misbehaves: sudo $0 restore $GATE_VERIFIED"
-        warn "   (that puts back every app as it was in that backup)"
-    fi
-    return "$rc"
+    roll_back "$name" "${saved[@]}"
 }
 
 remote_version() {  # remote_version IMAGE -> version label of the registry's image for this CPU (empty if it has none)
@@ -3438,7 +3448,7 @@ uninstall() {
     fi
     clear
     compose_each down
-    docker ps -aq --filter "name=patfixit_" | xargs -r docker rm -f >/dev/null
+    docker ps -aq --filter "name=^/?patfixit_" | xargs -r docker rm -f >/dev/null
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
     rm -f /etc/cron.d/patfixit /usr/local/bin/patfixit-backup "$HEALTH_CRON" "$HEALTH_BIN"
     if [[ "$wipe" == true ]]; then

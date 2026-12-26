@@ -61,6 +61,9 @@ t "homarr deploy tells you the server address" 'out=$(deploy_many homarr 2>&1); 
 t "other apps get no setup hint"           'out=$(deploy_many ntfy 2>&1); ! grep -q "Usual server address" <<< "$out"'
 t "immich waits for a healthy database and Redis" 'deploy_many immich; f=$DATA/immich/docker-compose.yml
     [[ $(grep -c "condition: service_healthy" "$f") == 2 ]] && grep -q "pg_isready --username=postgres --dbname=immich" "$f"'
+t "PATFIXIT_BIND must be an address too"    'export PATFIXIT_BIND=not-an-ip; out=$(load_config 2>&1); load_config 2>/dev/null; [[ "$BIND_ADDR" == 127.0.0.1 && "$out" == *not-an-ip* ]]'
+t "PATFIXIT_BIND goes before the settings file" 'export PATFIXIT_BIND=192.0.2.7; load_config; [[ "$BIND_ADDR" == 192.0.2.7 ]]'
+t "uninstall removes only containers whose name starts with patfixit_" 'confirm_danger() { return 0; }; whiptail() { return 1; }; clear() { :; }; rm() { :; }; (uninstall); grep -qF "docker ps -aq --filter name=^/?patfixit_" "$FAKE_LOG"'
 t "typo deploys nothing"                  '! deploy_many ntfy jellyfim && [[ ! -s $APPS_FILE ]]'
 t "crash loop is reported as a failure"    'export FAKE_CRASH=ntfy; ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"keeps crashing"*"example crash"* ]]'
 t "hand edits survive a redeploy"          'deploy_many scrutiny; echo "# c" >> $DATA/scrutiny/docker-compose.yml; sed -i "s/SYS_RAWIO/SYS_ADMIN/" $DATA/scrutiny/docker-compose.yml
@@ -824,6 +827,9 @@ t "gate: a redeploy of the same image needs none" "$G"'kuma; deploy_many uptime-
 t "gate: a removed app with data needs one before it returns" "$G"'kuma; remove_app uptime-kuma; publish $K:1 b; deploy_many uptime-kuma && [[ $(backups) -eq 1 ]]'
 t "gate: deploy without a backup leaves the app alone" "$G"'kuma; publish $K:1 b; backup_run() { return 1; }; MEM_LIMIT=1g; ! deploy_many uptime-kuma && runs uptime-kuma $K:1 a && grep -q "memory: 2g" "$DATA/uptime-kuma/docker-compose.yml" && [[ $(ls "$DATA/uptime-kuma" | xargs) == "data docker-compose.yml" && $(ups) -eq 0 ]]'
 t "gate: a rolled back update names the backup" "$G"'kuma; publish $K:1 b; id "$K:1 b" > "$CT/crash"; STARTUP_WAIT=2; out=$(update_containers 2>&1); [[ $? -eq 1 && "$out" == *"restore $(list_backups)"* ]] && runs uptime-kuma $K:1 a'
+t "gate: a deploy whose newer image crashes goes back to the old one" "$G"'kuma; publish $K:1 b; id "$K:1 b" > "$CT/crash"; STARTUP_WAIT=2; out=$(deploy_many uptime-kuma 2>&1); [[ $? -eq 1 && "$out" == *"back on its previous image"*"restore $(list_backups)"* ]] && runs uptime-kuma $K:1 a'
+t "gate: a rolled back deploy puts the compose file back too" "$G"'kuma; f=$DATA/uptime-kuma/docker-compose.yml; cp "$f" "$BASE/before"; publish $K:1 b; id "$K:1 b" > "$CT/crash"; STARTUP_WAIT=2; MEM_LIMIT=1g; ! deploy_many uptime-kuma && cmp "$f" "$BASE/before" && [[ ! -e "$f.previous" ]]'
+t "gate: a first deploy that crashes has nothing to go back to" "$G"'id "$K:1 a" > "$CT/crash"; STARTUP_WAIT=2; out=$(deploy_many uptime-kuma 2>&1); [[ $? -eq 1 && "$out" == *"keeps crashing"* && "$out" != *"previous image"* ]]'
 t "gate: new catalog apps are covered unless listed" 'needs_backup vaultwarden && needs_backup postgres && needs_backup jellyfin && needs_backup some-new-app && ! needs_backup it-tools && ! needs_backup dozzle'
 # pins
 t "pin: read from the settings"             'printf "PIN_UPTIME_KUMA=1.23.0\nPIN_NTFY=\n" >> "$ENV_FILE"; out=$(load_config 2>&1); load_config; [[ "${APP_PINS[uptime-kuma]}" == 1.23.0 && -z "${APP_PINS[ntfy]:-}" && "$out" != *unknown* ]]'
