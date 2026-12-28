@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- **A long download says how far it is,** in the terminal and in Fleet: "yacht: 120 MB downloaded, 4 of 9 parts done", every 10 seconds, also during `update`. When nothing arrives, it says for how long. Needs a Docker Compose that knows `--progress json`; an older one downloads as before.
 - `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
 - A [step-by-step guide to Nginx Proxy Manager](docs/NGINX-PROXY-MANAGER.md): HTTPS addresses for your apps, and the public address Activepieces needs before GitHub or Slack webhooks can reach it.
 
