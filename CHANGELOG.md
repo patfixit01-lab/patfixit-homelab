@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 20.1.0
+
+### Fixed
+- **Apps could end up in two data folders**, depending on who ran the script. The folder is now written to `/etc/patfixit.home` at the first deploy, and `deploy`, `update`, `remove`, `purge`, `restore` and the menu stop when a second one has apps.
+
+### Added
+- `merge FOLDER` shows how a second data folder would be joined into the one in use; `--apply` does it, and puts both back if an app doesn't start. It needs a checked backup of both from the last 24 hours. Nothing is deleted.
+- `backup --schedule [off]`.
+
+### Changed
+- **The nightly backup is switched on at the first deploy.** `backup --schedule off` turns it off.
+
+### Not tested
+- `merge` with real containers. The tests use a fake Docker.
+
 ### Added
 - `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
 - A [step-by-step guide to Nginx Proxy Manager](docs/NGINX-PROXY-MANAGER.md): HTTPS addresses for your apps, and the public address Activepieces needs before GitHub or Slack webhooks can reach it.
