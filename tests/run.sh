@@ -14,10 +14,13 @@ echo "docker $*" >> "$FAKE_LOG"
 app="${*: -1}"; app="${app#patfixit_}"; var="FAKE_STATE_${app//-/_}"
 case "$*" in
     "compose version"*) exit 0 ;;
+    "compose --help") [[ -z "${FAKE_PULL:-}" ]] || echo "      --progress string  Set type of progress output (auto, tty, plain, json, quiet)" ;;
+    "compose --progress json pull") cat "$FAKE_PULL"; sleep "${FAKE_PULL_SECONDS:-0}"; exit "${FAKE_PULL_RC:-0}" ;;
     "compose up"*) [[ "${PWD##*/}" != "${FAKE_FAIL_UP:-none}" ]] || exit 1 ;;
     "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
     "manifest inspect"*) [[ -n "${FAKE_MANIFEST:-}" ]] && cat "$FAKE_MANIFEST" ;;
     "image inspect "[!-]*) [[ -z "${FAKE_NO_IMAGE:-}" ]] || exit 1 ;;
+    *'project.working_dir"}} patfixit_'*) c="${*: -1}"; [[ -z "${FAKE_FOREIGN:-}" || "$c" != "$FAKE_FOREIGN" ]] || echo "/root/patfixit/data/${app%%_*}" ;;
     *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
     inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
     logs*) echo "fatal: example crash" ;;
@@ -33,9 +36,9 @@ pass=0; fail=0; n=0
 t() {  # t DESCRIPTION SNIPPET  (the snippet's exit code decides)
     local out; n=$((n + 1))
     if out=$(env PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/docker.log" PATFIXIT_HOME="$TMP/home$n" PATFIXIT_IP=192.0.2.10 \
-        PATFIXIT_HOME_FILE="$TMP/homefile$n" PATFIXIT_SEARCH="$TMP/other$n" \
+        PATFIXIT_HOME_FILE="$TMP/homefile$n" OTHER="$TMP/other$n" \
         PATFIXIT_BACKUP_CRON="$TMP/cron$n" PATFIXIT_BACKUP_BIN="$TMP/nightly$n" \
-        PATFIXIT_STARTUP_WAIT=2 NON_INTERACTIVE=true SCRIPT="$SCRIPT" TMP="$TMP" \
+        PATFIXIT_LOCK="$TMP/change.lock" PATFIXIT_STARTUP_WAIT=2 NON_INTERACTIVE=true SCRIPT="$SCRIPT" TMP="$TMP" \
         bash -c 'source "$SCRIPT"; ensure_layout; load_config; detect_compose
                  '"$2" 2>&1 < /dev/null); then
         pass=$((pass + 1)); echo "ok   $1"
@@ -954,20 +957,14 @@ t "logs: so does the scheduled health check" 'health_check_script > "$BASE/healt
 t "logs: a folder that can't be written doesn't stop anything" 'mv() { return 1; }; LOG_MAX_KB=1; head -c 2000 /dev/zero | tr "\0" x > "$LOG_FILE"; ensure_layout && [[ $(stat -c %s "$LOG_FILE") -eq 2000 ]]'
 
 # --- 20.1.0: one data folder per server
-# second: another PatFixIt folder that has an app
-second='mkdir -p "$PATFIXIT_SEARCH/config"; echo "ntfy 8087" > "$PATFIXIT_SEARCH/config/apps.map"; require_root() { :; }; '
 base_of='bash -c "source \"$SCRIPT\"; echo \$BASE"'
 t "home: the recorded folder is used"      'mkdir "$TMP/kept$$"; echo "$TMP/kept$$" > "$PATFIXIT_HOME_FILE"; [[ $(unset PATFIXIT_HOME; '"$base_of"') == "$TMP/kept$$" ]]'
 t "home: PATFIXIT_HOME wins over it"       'echo "$TMP" > "$PATFIXIT_HOME_FILE"; [[ $('"$base_of"') == "$PATFIXIT_HOME" ]]'
 t "home: a recorded folder that is gone is ignored" 'echo "$TMP/nope" > "$PATFIXIT_HOME_FILE"; [[ $(unset PATFIXIT_HOME; '"$base_of"') == */patfixit ]]'
 t "home: a deploy records it"              'deploy_many ntfy && [[ $(cat "$PATFIXIT_HOME_FILE") == "$BASE" ]]'
-t "home: a second folder stops a deploy"   "$second"'out=$( (main deploy ntfy) 2>&1 ) && exit 1; grep -qF "$PATFIXIT_SEARCH" <<< "$out" && grep -q "merge" <<< "$out" && [[ -z $(deployed_apps) ]]'
-t "home: and remove, update and restore"   "$second"'for c in "remove ntfy" "update" "restore x.tar.gz"; do out=$( (main $c) 2>&1 ) && exit 1; grep -qF "$PATFIXIT_SEARCH" <<< "$out" || exit 1; done'
-t "home: status still works"               "$second"'(main status) > /dev/null'
-t "home: an empty second folder is fine"   'require_root() { :; }; mkdir -p "$PATFIXIT_SEARCH/config"; : > "$PATFIXIT_SEARCH/config/apps.map"; (main deploy ntfy)'
 
 # --- 20.1.0: merge preview. O is the other folder; "other" deploys apps there and backs it up.
-M='require_root() { :; }; O=$PATFIXIT_SEARCH
+M='require_root() { :; }; O=$OTHER
 other() { PATFIXIT_HOME=$O PATFIXIT_HOME_FILE=/dev/null APPS="$*" bash -c "source \"\$SCRIPT\"; ensure_layout; load_config; detect_compose; deploy_many \$APPS && backup_now" >/dev/null 2>&1; }
 snap() { find "$O" "$BASE" -type f ! -path "*/logs/*" ! -name .backup.lock -exec md5sum {} + | sort; }
 '
@@ -986,14 +983,15 @@ M2="$M"'snap() { find "$O" "$BASE" -type f ! -path "*/logs/*" ! -path "*/merge-*
 apps() { main merge "$O" --apply "$@"; }
 '
 t "merge apply: an app moves with its files and settings" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; echo NTFY_PASSWORD=abc >> "$O/secrets/credentials.env"; deploy_many dozzle; backup_now; apps >/dev/null 2>&1 || exit 1
-    [[ $(cat "$DATA/ntfy/marker") == theirs && ! -e $O/data/ntfy ]] && grep -q "^ntfy " "$APPS_FILE" && grep -q "^ntfy:" "$PORTS_FILE" && grep -qx NTFY_PASSWORD=abc "$CREDS_FILE" && ! grep -rqF "$O/" "$DATA/ntfy/docker-compose.yml" && [[ -z $(other_homes) && -n $(ls "$O"/config/apps.map.before-merge-*) ]]'
+    [[ $(cat "$DATA/ntfy/marker") == theirs && ! -e $O/data/ntfy ]] && grep -q "^ntfy " "$APPS_FILE" && grep -q "^ntfy:" "$PORTS_FILE" && grep -qx NTFY_PASSWORD=abc "$CREDS_FILE" && ! grep -rqF "$O/" "$DATA/ntfy/docker-compose.yml" && [[ ! -e $O/config/apps.map && -n $(ls "$O"/config/apps.map.before-merge-*) ]]'
 t "merge apply: take other keeps our copy aside" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; deploy_many ntfy; echo ours > "$DATA/ntfy/marker"; backup_now; apps --from-other ntfy >/dev/null 2>&1 || exit 1; [[ $(cat "$DATA/ntfy/marker") == theirs && $(cat "$DATA"/ntfy.before-merge-*/marker) == ours ]]'
-t "merge apply: keep here leaves the other copy where it is" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; deploy_many ntfy; echo ours > "$DATA/ntfy/marker"; backup_now; apps --keep-here ntfy >/dev/null 2>&1 || exit 1; [[ $(cat "$DATA/ntfy/marker") == ours && $(cat "$O/data/ntfy/marker") == theirs && -z $(other_homes) ]]'
+t "merge apply: keep here leaves the other copy where it is" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; deploy_many ntfy; echo ours > "$DATA/ntfy/marker"; backup_now; apps --keep-here ntfy >/dev/null 2>&1 || exit 1; [[ $(cat "$DATA/ntfy/marker") == ours && $(cat "$O/data/ntfy/marker") == theirs && ! -e $O/config/apps.map ]]'
 t "merge apply: a moved app gets its usual port back" "$M2"'mkdir -p "$O/config"; echo "ntfy:9999" > "$O/config/ports.map"; other ntfy; deploy_many dozzle; backup_now; apps >/dev/null 2>&1 || exit 1; [[ $(app_port_of ntfy) == "${APP_PORT[ntfy]}" ]] && grep -q ":${APP_PORT[ntfy]}:" "$DATA/ntfy/docker-compose.yml" && ! grep -q ":9999:" "$DATA/ntfy/docker-compose.yml"'
 t "merge apply: and keeps its own when that is taken" "$M2"'mkdir -p "$O/config"; echo "ntfy:9999" > "$O/config/ports.map"; other ntfy; deploy_many dozzle; backup_now; echo "x:${APP_PORT[ntfy]}" >> "$PORTS_FILE"; apps >/dev/null 2>&1 || exit 1; [[ $(app_port_of ntfy) == 9999 ]]'
 t "merge apply: another disk copies and keeps the source" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; deploy_many dozzle; backup_now; same_fs() { false; }; apps >/dev/null 2>&1 || exit 1; [[ $(cat "$DATA/ntfy/marker") == theirs && $(cat "$O"/data/ntfy.before-merge-*/marker) == theirs ]]'
 t "merge apply: an app that will not start puts both folders back" "$M2"'other ntfy; deploy_many ntfy; backup_now; before=$(snap); export FAKE_FAIL_UP=ntfy; (apps --from-other ntfy) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
 t "merge apply: so does an interruption halfway" "$M2"'other ntfy; deploy_many dozzle; backup_now; before=$(snap); merge_settings() { kill -TERM "$BASHPID"; }; (apps) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
+t "merge apply: not while another run changes apps" "$M2"'other ntfy; deploy_many dozzle; backup_now; before=$(snap); exec 8>> "$LOCK_FILE"; flock -n 8 || exit 1; (apps) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
 t "merge apply: a refused preview changes nothing" "$M2"'other ntfy; deploy_many ntfy; backup_now; before=$(snap); (apps) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
 
 # --- 20.1.0: nightly backup on by default
@@ -1004,6 +1002,86 @@ t "nightly: says when copies stay on this disk" 'out=$(deploy_many ntfy 2>&1); g
 t "nightly: quiet about it with a copy folder"  'BACKUP_COPY_DIR="$TMP/copies"; out=$(deploy_many ntfy 2>&1); ! grep -q "same disk" <<< "$out"'
 t "nightly: another folder's job is left alone" 'echo "BASE=\"/elsewhere\"" > "$PATFIXIT_BACKUP_BIN"; echo theirs > "$PATFIXIT_BACKUP_CRON"; deploy_many ntfy && [[ $(cat "$PATFIXIT_BACKUP_CRON") == theirs ]]'
 t "nightly: an unknown option is refused"   "$R"'! (main backup --schedul) >/dev/null 2>&1'
+
+# Two PatFixIt folders on one machine: containers have the same names in both
+t "another folder's app: deploy leaves it alone" \
+  'export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   if out=$(deploy_app it-tools 2>&1); then exit 1; fi
+   grep -q "patfixit_it-tools.*/root/patfixit" <<< "$out" && ! grep -qE "compose (pull|up)" "$FAKE_LOG" && [[ ! -e "$DATA/it-tools" ]]'
+t "another folder's app: a helper container counts too" \
+  'export FAKE_FOREIGN=patfixit_immich_redis; container_names() { printf "patfixit_immich\npatfixit_immich_redis\n"; }; : > "$FAKE_LOG"
+   ! deploy_app immich && ! grep -qE "compose (pull|up)" "$FAKE_LOG"'
+t "another folder's app: update leaves it alone" \
+  'deploy_app it-tools; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   ! update_containers it-tools && ! grep -qE "compose (pull|up)" "$FAKE_LOG"'
+t "another folder's app: remove only drops it from this list" \
+  'deploy_app it-tools; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   remove_app it-tools && [[ -z "$(app_port_of it-tools)" && -d "$DATA/it-tools" ]] && ! grep -qE "compose down|docker rm" "$FAKE_LOG"'
+t "another folder's app: purge is refused and nothing changes" \
+  'deploy_app it-tools; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   ! remove_app it-tools purge && [[ -n "$(app_port_of it-tools)" && -d "$DATA/it-tools" ]] && ! grep -qE "compose down|docker rm" "$FAKE_LOG"'
+t "this folder's own app deploys, updates and is removed as before" \
+  'deploy_app it-tools && deploy_app it-tools && update_containers it-tools && : > "$FAKE_LOG" && remove_app it-tools && grep -q "compose down" "$FAKE_LOG"'
+
+t "another folder's app: start, stop and restart all leave it alone" \
+  'deploy_app it-tools; deploy_app ntfy; export FAKE_FOREIGN=patfixit_it-tools; ran=""
+   docker() { if [[ "$1" == compose && "$2" != version ]]; then ran+=" $(basename "$PWD")"; echo "$(basename "$PWD") $*" >> "$TMP/each"; else command docker "$@"; fi; }
+   for w in "up -d" stop restart; do : > "$TMP/each"; if compose_each $w; then exit 1; fi; grep -q "^ntfy" "$TMP/each" || exit 1; ! grep -q "^it-tools" "$TMP/each" || exit 1; done'
+t "another folder's app: restore stops before it changes anything" \
+  'deploy_app it-tools; echo x > "$DATA/it-tools/mine"; backup_now || exit 1; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   f=$(ls "$BACKUP"/patfixit_*.tar.gz | head -n 1)
+   if out=$(restore_backup "$f" 2>&1); then exit 1; fi
+   grep -q "Nothing was changed" <<< "$out" && ! grep -qE "compose (stop|up)" "$FAKE_LOG" && [[ -f "$DATA/it-tools/mine" ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "uninstall removes only the containers of this folder" \
+  'docker() { case "$*" in "ps -a --filter name=^patfixit_ --format {{.Names}}") printf "patfixit_it-tools\npatfixit_ntfy\n" ;; *) command docker "$@" ;; esac; }
+   export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"; remove_own_containers
+   grep -q "docker rm -f patfixit_ntfy" "$FAKE_LOG" && ! grep -q "rm -f.*it-tools" "$FAKE_LOG"'
+
+# One change at a time on this machine, whichever PATFIXIT_HOME it works in
+t "a second run is refused while one changes apps, and says who holds the lock" \
+  'exec 8>> "$LOCK_FILE"; flock 8; echo "PID 4711 in /root/patfixit" > "$LOCK_FILE"
+   if out=$(with_change_lock touch "$TMP/ran$$" 2>&1); then exit 1; fi
+   grep -q "4711 in /root/patfixit" <<< "$out" && [[ ! -e "$TMP/ran$$" ]]'
+t "the lock is free again after a run, also after one that failed" \
+  '! with_change_lock false && with_change_lock true && flock -n "$LOCK_FILE" true'
+t "a run that holds the lock can go on to its next step" 'inner() { with_change_lock true; }; with_change_lock inner && flock -n "$LOCK_FILE" true'
+t "the exit code of the run is kept" 'with_change_lock bash -c "exit 7"; [[ $? == 7 ]]'
+t "a lock that can not be opened stops the run" 'LOCK_FILE=/proc/nope/x; ! with_change_lock touch "$TMP/ran$$" && [[ ! -e "$TMP/ran$$" ]]'
+t "commands that change apps take the lock" \
+  'require_root() { :; }; setup_host() { :; }; need_docker() { :; }; ask_tty() { :; }; deploy_app ntfy; exec 8>> "$LOCK_FILE"; flock 8; : > "$FAKE_LOG"
+   for c in "deploy ntfy" deploy-all "remove ntfy" "purge ntfy" update "update ntfy" "restore x" migrate-store "migrate-store --cleanup"; do
+       if out=$(main $c 2>&1); then echo "$c went on"; exit 1; fi; grep -q "Another PatFixIt run" <<< "$out" || { echo "$c: $out"; exit 1; }; done
+   ! grep -qE "compose (pull|up|down)" "$FAKE_LOG" && [[ -n "$(app_port_of ntfy)" ]]'
+t "looking works while another run changes apps" \
+  'require_root() { :; }; need_docker() { :; }; exec 8>> "$LOCK_FILE"; flock 8; main status && main inventory && main list'
+t "no menu entry changes apps without the lock" \
+  '! grep -nE "(clear;|run_and_pause|&& \{|^ +)( *)(deploy_many|restore_backup|update_containers|compose_each (restart|stop|up)|remove_app|cleanup_docker *(;;|$)) *" <(sed -n "/^# =* MENUS/,/^# =* HOST & NETWORK/p" "$SCRIPT") | grep -v with_change_lock | grep -v -- --dry-run | grep .'
+
+# How far a download is. The lines are what Docker Compose 5.8.1 really says
+cat > "$TMP/pull.json" <<'JSON'
+{"id":"Image a/b:1","status":"Working","text":"Pulling"}
+{"id":"l1","parent_id":"Image a/b:1","status":"Working","text":"Pulling fs layer","details":"0B"}
+{"id":"l2","parent_id":"Image a/b:1","status":"Working","text":"Pulling fs layer","details":"0B"}
+{"id":"l1","parent_id":"Image a/b:1","status":"Working","text":"Downloading","details":"1MB","current":1048576,"total":6000000,"percent":17}
+{"id":"l1","parent_id":"Image a/b:1","status":"Done","text":"Download complete","details":"0B","percent":100}
+{"id":"l2","parent_id":"Image a/b:1","status":"Working","text":"Downloading","details":"4MB","current":4000000,"total":14000000,"percent":29}
+JSON
+t "a download says how far it is" \
+  'export FAKE_PULL="$TMP/pull.json"; PULL_EVERY=0; out=$(deploy_app it-tools 2>&1) || exit 1
+   grep -q "it-tools: 10 MB downloaded, 1 of 2 parts done" <<< "$out" && ! grep -q "{" <<< "$out"'
+t "a quick download says nothing extra" \
+  'export FAKE_PULL="$TMP/pull.json"; out=$(deploy_app it-tools 2>&1) && ! grep -q "MB downloaded" <<< "$out"'
+t "a download that hangs says so" \
+  'export FAKE_PULL="$TMP/pull.json" FAKE_PULL_SECONDS=4; PULL_EVERY=1; out=$(deploy_app it-tools 2>&1) || exit 1
+   grep -q "nothing new for" <<< "$out"'
+t "a download that fails is still noticed, and the log says why" \
+  'export FAKE_PULL="$TMP/pull$$" FAKE_PULL_RC=1; echo "{\"error\":true,\"message\":\"no such manifest\"}" > "$FAKE_PULL"
+   out=$(deploy_app it-tools 2>&1); grep -q "Could not pull the image" <<< "$out" && grep -q "no such manifest" "$LOG_FILE"'
+t "an update shows its download, and one that fails changes nothing" \
+  'deploy_app it-tools; export FAKE_PULL="$TMP/pull.json"; PULL_EVERY=0
+   out=$(update_containers it-tools 2>&1) || exit 1; grep -q "10 MB downloaded" <<< "$out" || exit 1
+   export FAKE_PULL_RC=1; : > "$FAKE_LOG"; ! update_containers it-tools && ! grep -q "compose up" "$FAKE_LOG"'
+t "an older Compose downloads as before" 'deploy_app it-tools && grep -q "docker compose pull -q" "$FAKE_LOG"'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

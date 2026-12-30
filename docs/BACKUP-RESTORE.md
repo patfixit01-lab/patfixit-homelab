@@ -36,7 +36,7 @@ It is switched on at the first deploy. `sudo ./patfixit.sh backup --schedule off
 
 ## One data folder, and joining two
 
-The script writes its data folder to `/etc/patfixit.home` at the first deploy. When a second folder has apps (usually after running it both with and without `sudo`), `deploy`, `update`, `remove`, `purge`, `restore` and the menu stop.
+The script writes its data folder to `/etc/patfixit.home` at the first deploy. If a second folder already has apps (usually after running it both with and without `sudo`), its apps are [left alone](TROUBLESHOOTING.md#two-patfixit-folders-on-one-machine). To join it into the folder in use:
 
 ```bash
 sudo ./patfixit.sh backup                                      # the folder in use

@@ -4,22 +4,22 @@
 
 ## 20.1.0
 
-### Fixed
-- **Apps could end up in two data folders**, depending on who ran the script. The folder is now written to `/etc/patfixit.home` at the first deploy, and `deploy`, `update`, `remove`, `purge`, `restore` and the menu stop when a second one has apps.
-
-### Added
-- `merge FOLDER` shows how a second data folder would be joined into the one in use; `--apply` does it, and puts both back if an app doesn't start. It needs a checked backup of both from the last 24 hours. Nothing is deleted.
-- `backup --schedule [off]`.
-
 ### Changed
 - **The nightly backup is switched on at the first deploy.** `backup --schedule off` turns it off.
 
-### Not tested
-- `merge` with real containers. The tests use a fake Docker.
-
 ### Added
+- `merge FOLDER` shows how a second data folder would be joined into the one in use; `--apply` does it, and puts both back if an app doesn't start. It needs a checked backup of both from the last 24 hours. Nothing is deleted. Not yet tried with real containers.
+- `backup --schedule [off]`.
+- The data folder is written to `/etc/patfixit.home` at the first deploy, so running with and without `sudo` uses the same one.
+- **A long download says how far it is,** in the terminal and in Fleet: "yacht: 120 MB downloaded, 4 of 9 parts done", every 10 seconds, also during `update`. When nothing arrives, it says for how long. Needs a Docker Compose that knows `--progress json`; an older one downloads as before.
 - `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
 - A [step-by-step guide to Nginx Proxy Manager](docs/NGINX-PROXY-MANAGER.md): HTTPS addresses for your apps, and the public address Activepieces needs before GitHub or Slack webhooks can reach it.
+
+### Fixed
+- **Two runs could change apps at the same time,** for example Fleet and a person in a terminal. Now `deploy`, `remove`, `purge`, `update`, `restore`, `migrate-store`, `cleanup` and the same entries of the menu take one lock for the whole machine (`/run/patfixit.lock`), whichever folder they work in. A second run stops at once, changes nothing and says who is working. Looking (`status`, `health`, `logs`, `update --check`) and backups work as before.
+- `restore`, and "Restart all", "Stop all" and "Start all" in the menu, leave apps of another PatFixIt folder alone. `restore` stops before it changes anything when an app of this folder's list belongs to another one.
+- "Uninstall" removed the containers of every PatFixIt folder on the machine. Now it removes only those of its own.
+- **Two PatFixIt folders on one machine took over each other's apps.** Containers have the same names in both, so a `deploy` or `update` from the second folder replaced the first one's container and started it with other data, and `remove` took it down. This happens for example when Fleet works in `/root/patfixit` and the script in `/home/<user>/patfixit`. Now `deploy` and `update` leave such an app alone and name the other folder, `remove` only takes it off this folder's list, and `purge` is refused. [How to get back to one folder](docs/TROUBLESHOOTING.md#two-patfixit-folders-on-one-machine).
 
 ### Removed
 - `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.

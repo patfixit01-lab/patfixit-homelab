@@ -77,6 +77,7 @@ DOCKER_ROOT="${PATFIXIT_DOCKER_ROOT:-/var/lib/docker}"
 CONTAINERD_ROOT="${PATFIXIT_CONTAINERD_ROOT:-/var/lib/containerd}"
 BACKUP_CRON="${PATFIXIT_BACKUP_CRON:-/etc/cron.d/patfixit}"
 BACKUP_BIN="${PATFIXIT_BACKUP_BIN:-/usr/local/bin/patfixit-backup}"
+LOCK_FILE="${PATFIXIT_LOCK:-/run/patfixit.lock}"   # one for the machine, not for each PATFIXIT_HOME: container names are shared
 HEALTH_CRON="${PATFIXIT_HEALTH_CRON:-/etc/cron.d/patfixit-health}"
 HEALTH_BIN="${PATFIXIT_HEALTH_BIN:-/usr/local/bin/patfixit-health}"
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
@@ -1289,18 +1290,6 @@ app_url() {  # app_url NAME PORT
     esac
 }
 
-other_homes() {  # every other data folder that has apps, one per line
-    local d kept="" listed=" " real
-    if [[ -r "$HOME_FILE" ]]; then read -r kept < "$HOME_FILE" || true; fi
-    # shellcheck disable=SC2086  # the search list holds patterns
-    for d in ${PATFIXIT_SEARCH:-/root/patfixit /home/*/patfixit} $kept; do
-        [[ -s "$d/config/apps.map" ]] || continue
-        real=$(realpath -m -- "$d")
-        [[ "$real" != "$(realpath -m -- "$BASE")" && "$listed" != *" $real "* ]] || continue
-        listed+="$real "; printf '%s\n' "$d"
-    done
-}
-
 # ========================= MERGE TWO FOLDERS =========================
 apps_of() { awk 'NF {print $1}' "$1/config/apps.map" 2>/dev/null; }
 same_fs() { [[ "$(stat -c %d "$1")" == "$(stat -c %d "$2")" ]]; }
@@ -1510,16 +1499,11 @@ merge_cmd() {  # merge_cmd OTHER [choices] [--apply] -> shows the plan; --apply 
     merge_plan "${args[@]}" || return 1
     [[ "$apply" == true ]] || { info "Nothing was changed. Add --apply to do it."; return 0; }
     ask_tty "Merge ${args[0]} into $BASE? Its apps stop for a moment." || die "Cancelled."
-    with_backup_lock merge_apply "${args[@]}"
+    with_change_lock with_backup_lock merge_apply "${args[@]}"
 }
 
-guard_single_home() {  # a second folder would split the apps again
-    local others; others=$(other_homes)
-    [[ -z "$others" ]] || die "⛔ This server has apps in more than one folder: $BASE and ${others//$'\n'/, }.
-   Nothing was changed. Join them first: sudo $0 merge ${others%%$'\n'*}"
-}
 
-record_home() {
+record_home() {  # the first folder to deploy stays the one used
     [[ $EUID -eq 0 || -n "${PATFIXIT_HOME_FILE:-}" ]] || return 0
     [[ -s "$HOME_FILE" ]] || printf '%s\n' "$BASE" > "$HOME_FILE" || warn "⚠️ Could not write $HOME_FILE"
 }
@@ -1876,15 +1860,93 @@ redeploy_retired() {  # redeploy_retired NAME -> newest image, with the compose 
     local name=$1 dir="$DATA/$1" port
     port=$(app_port_of "$name"); port=${port:-$(saved_port "$name")}
     info "🚀 Redeploying $name (no longer in the catalog, so its settings stay as they are)..."
-    (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1) || warn "⚠️ Could not pull the image for $name — trying a cached copy"
+    pull_images "$name" || warn "⚠️ Could not pull the image for $name — trying a cached copy"
     (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1) || { error "❌ $name failed to start — details in $LOG_FILE"; return 1; }
     record_app "$name" "${port:--}"
     stays_up "$name" || { error "❌ $name started but keeps crashing. Its last log lines:"; show_crash_log "$name"; return 1; }
     log "✅ $name is running"
 }
 
+CHANGE_LOCKED=false
+with_change_lock() {  # with_change_lock CMD... -> one run at a time deploys, updates, removes or restores. Fleet takes the same lock
+    if [[ "$CHANGE_LOCKED" == true ]] || ! have flock; then "$@"; return; fi
+    local rc
+    if ! { exec 7>> "$LOCK_FILE"; } 2>/dev/null; then error "❌ Can't open $LOCK_FILE. Nothing was changed."; return 1; fi
+    if ! flock -n 7; then
+        exec 7>&-
+        error "❌ Another PatFixIt run is changing apps on this machine ($(head -c 300 "$LOCK_FILE" 2>/dev/null | tr -cd '[:print:]')). Nothing was changed."
+        error "   Try again when it has finished."
+        return 1
+    fi
+    echo "PID $$ in $BASE, since $(date '+%F %T')" > "$LOCK_FILE"
+    CHANGE_LOCKED=true
+    "$@"; rc=$?
+    CHANGE_LOCKED=false
+    exec 7>&-   # a compose that still runs after a kill keeps the lock until it ends
+    return "$rc"
+}
+
+PULL_EVERY=10   # seconds between two lines about a download
+
+pull_images() (  # pull_images NAME -> downloads the images of the app, and says how far it is
+    cd "$DATA/$1" || exit 1
+    if [[ "${COMPOSE[0]}" == docker ]] && grep -q 'json' <<< "$(docker compose --help 2>/dev/null)"; then
+        "${COMPOSE[@]}" --progress json pull 2>&1 | pull_progress "$1"
+        exit "${PIPESTATUS[0]}"
+    fi
+    "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1
+)
+
+pull_progress() {  # pull_progress NAME < what 'docker compose --progress json pull' says
+    local line part="" id key bytes done_ rc last=$SECONDS heard=$SECONDS
+    local -A got=() size_of=() over=()
+    while true; do
+        IFS= read -r -t "$(( PULL_EVERY > 0 ? PULL_EVERY : 1 ))" line; rc=$?
+        if (( rc > 128 )); then part+=$line; line=""   # nothing new for a while, maybe half a line
+        elif (( rc != 0 )) && [[ -z "$part$line" ]]; then break
+        else line=$part$line; part=""; heard=$SECONDS; fi
+        id=""; [[ "$line" =~ \"id\":\"([^\"]+)\" ]] && id=${BASH_REMATCH[1]}
+        case "$line" in
+            *'"error":true'*|*'"status":"Error"'*|*'"text":"Pulled"'*) printf '%s\n' "$line" >> "$LOG_FILE" ;;
+            *'"text":"Pulling fs layer"'*) size_of[$id]=${size_of[$id]:-0} ;;
+            *'"text":"Downloading"'*)
+                [[ "$line" =~ \"current\":([0-9]+) ]] && got[$id]=${BASH_REMATCH[1]}
+                [[ "$line" =~ \"total\":([0-9]+) ]] && size_of[$id]=${BASH_REMATCH[1]} ;;
+            *'"text":"Download complete"'*|*'"text":"Pull complete"'*) got[$id]=${size_of[$id]:-0}; over[$id]=1 ;;
+        esac
+        (( SECONDS - last >= PULL_EVERY && ${#size_of[@]} > 0 )) || continue
+        last=$SECONDS; bytes=0; done_=0
+        for key in "${!size_of[@]}"; do bytes=$((bytes + ${got[$key]:-0})); done_=$((done_ + ${over[$key]:-0})); done
+        line="⬇️ $1: $((bytes / 1000000)) MB downloaded, $done_ of ${#size_of[@]} parts done"
+        (( SECONDS - heard < PULL_EVERY || rc <= 128 )) || line+=" (nothing new for $((SECONDS - heard)) seconds)"
+        info "$line"
+    done
+}
+
+made_elsewhere() {  # made_elsewhere CONTAINER -> its app folder when another PATFIXIT_HOME made it; 1 if not
+    local dir; dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$1" 2>/dev/null) || return 1
+    [[ "$dir" == /* && "$dir" != "$DATA"/* && ! "$(dirname "$dir")" -ef "$DATA" ]] && echo "$dir"
+}
+
+foreign_owner() {  # foreign_owner NAME -> "CONTAINER FOLDER" when another PATFIXIT_HOME made one of the app's containers; 1 if none
+    local c dir
+    for c in "$1" $(app_helpers "$1" "$(container_names)"); do
+        if dir=$(made_elsewhere "patfixit_$c"); then echo "patfixit_$c $dir"; return 0; fi
+    done
+    return 1
+}
+
+not_foreign() {  # not_foreign NAME -> 1 with a message when the app belongs to another PATFIXIT_HOME
+    local owner; owner=$(foreign_owner "$1") || return 0
+    # Names are the same in every PATFIXIT_HOME: going on would replace that container and start with this folder's data
+    error "❌ $1 was left alone: the container ${owner%% *} belongs to another PatFixIt folder, ${owner#* }"
+    error "   To work on it there: sudo env PATFIXIT_HOME=$(dirname "$(dirname "${owner#* }")") $0 ...   To join the two: $0 merge FOLDER. More: docs/TROUBLESHOOTING.md"
+    return 1
+}
+
 deploy_app() {
     local name=$1
+    not_foreign "$name" || return 1
     if is_retired_app "$name"; then redeploy_retired "$name"; return; fi
     is_known_app "$name" || { error "❌ Unknown app: $name (see: $0 list)"; return 1; }
     pin_ok "$name" || return 1
@@ -1906,7 +1968,7 @@ deploy_app() {
     write_compose "$name" "$bind" "$port" "$dir" || { error "❌ Could not write $file"; return 1; }
 
     info "🚀 Deploying $name..."
-    if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
+    if ! pull_images "$name"; then
         warn "⚠️ Could not pull the image for $name — trying a cached copy"
     fi
     if [[ "$guarded" == true ]] && images_changed "$file" "${saved[@]}" && ! ensure_backup "$name"; then
@@ -2030,6 +2092,12 @@ deploy_many() {  # deploy_many APP... ; returns 1 if any failed
 remove_app() {  # remove_app NAME [purge]
     local name=$1 purge=${2:-} dir="$DATA/$1"
     is_managed_app "$name" || { error "❌ '$name' isn't deployed here (see: $0 status)"; return 1; }
+    if ! not_foreign "$name"; then
+        [[ "$purge" != purge ]] || return 1
+        sed -i "/^$name /d" "$APPS_FILE"
+        log "🗑️ $name is no longer listed here. Its container goes on running, and the data in $dir is kept"
+        return 0
+    fi
     if [[ -f "$dir/docker-compose.yml" ]]; then
         (cd "$dir" && "${COMPOSE[@]}" down >> "$LOG_FILE" 2>&1) || docker rm -f "patfixit_$name" >/dev/null 2>&1
     else
@@ -2056,6 +2124,7 @@ compose_each() {  # compose_each ARGS... -> run compose in every deployed app's 
     local name failed=()
     for name in $(deployed_apps); do
         [[ -f "$DATA/$name/docker-compose.yml" ]] || continue
+        not_foreign "$name" || { failed+=("$name"); continue; }   # compose finds containers by the app's name, also those of another folder
         info "→ $name: ${COMPOSE[*]} $*"
         (cd "$DATA/$name" && "${COMPOSE[@]}" "$@" >> "$LOG_FILE" 2>&1) || { warn "⚠️ $name: '$*' failed"; failed+=("$name"); }
     done
@@ -2095,6 +2164,7 @@ rollback_app_images() {  # rollback_app_images NAME SAVED... -> 1 back on the pr
 update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and rolled back, 2 broken, 3 not updated (pull failed), 4 not updated (no verified backup)
     local name=$1 dir="$DATA/$1" s cname ref img saved=() rc file="$DATA/$1/docker-compose.yml"
     [[ -f "$file" ]] || { warn "⚠️ $name: no compose file — skipped"; return 0; }
+    not_foreign "$name" || return 3
     pin_ok "$name" || return 3
     mapfile -t saved < <(app_containers "$name")
     for s in "${saved[@]}"; do
@@ -2103,7 +2173,7 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
     done
     cp -p "$file" "$file.previous" || return 3
     apply_pin "$name" "$file" || { mv "$file.previous" "$file"; return 3; }
-    if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
+    if ! pull_images "$name"; then
         mv "$file.previous" "$file"
         warn "⚠️ $name: could not pull new images — left as it was${APP_PINS[$name]:+ (does version ${APP_PINS[$name]} exist?)}"; return 3
     fi
@@ -2197,7 +2267,7 @@ update_containers() {  # update_containers [APP...] -> one app at a time (defaul
     echo >&2
     log "Done: $ok app(s) up to date"
     [[ ${#rolled[@]} -eq 0 ]]  || warn "⏪ Rolled back (new image failed): ${rolled[*]}"
-    [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed, or a wrong PIN_ setting): ${skipped[*]}"
+    [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed, a wrong PIN_ setting, or it belongs to another PatFixIt folder): ${skipped[*]}"
     [[ ${#no_backup[@]} -eq 0 ]] || error "❌ Not updated without a verified backup: ${no_backup[*]}"
     [[ ${#still_down[@]} -eq 0 ]]  || error "❌ Not running after update and rollback: ${still_down[*]} — see $LOG_FILE"
     if [[ ${#rolled[@]} -gt 0 || ${#still_down[@]} -gt 0 || ${#no_backup[@]} -gt 0 ]]; then
@@ -2865,7 +2935,7 @@ backup_schedule() {  # backup_schedule [off]
 setup_automated_backups() {
     log "💾 Setting up nightly backups..."
     backup_schedule || return 1
-    deploy_app duplicati || true
+    with_change_lock deploy_app duplicati || true
 }
 
 restore_backup() {  # restore_backup FILE [--identity KEY_FILE] -> an encrypted copy is decrypted first
@@ -2945,6 +3015,8 @@ restore_run() {
     file=$(find_backup "$1") || return 1
     file=$(realpath -- "$file")
     verify_backup "$file" || { error "Nothing was changed."; return 1; }
+    for name in $(deployed_apps); do not_foreign "$name" || missing+=("$name"); done
+    if (( ${#missing[@]} > 0 )); then error "❌ Can't restore while these apps belong to another PatFixIt folder: ${missing[*]}. Nothing was changed."; return 1; fi
     old="$BASE/pre-restore_$(date +%F_%H%M%S)"
 
     # The current data stays next to the restored data, so both have to fit
@@ -3441,7 +3513,7 @@ main_menu() {
             1)  quick_deploy_wizard ;;
             2)  if confirm "Deploy all $(apps_in "${CORE_CATEGORIES[@]}" | wc -l) core apps?\n\nThis can take a while and needs about 4GB+ RAM."; then
                     clear; mapfile -t _apps < <(apps_in "${CORE_CATEGORIES[@]}")
-                    deploy_many "${_apps[@]}"; pause; deployment_summary
+                    with_change_lock deploy_many "${_apps[@]}"; pause; deployment_summary
                 fi ;;
             3)  category_menu ;;
             4)  custom_selection_menu ;;
@@ -3498,7 +3570,7 @@ quick_deploy_wizard() {
     confirm "Step 3/3 — Ready to deploy ${#apps[@]} apps:\n\n$(printf '%s ' "${apps[@]}")\n\nBackups: $([[ $features == *backups* ]] && echo yes || echo no)\n\nContinue?" || return 0
 
     clear
-    deploy_many "${apps[@]}"
+    with_change_lock deploy_many "${apps[@]}"
     [[ "$features" == *backups* ]] && setup_automated_backups
     pause
     deployment_summary
@@ -3527,7 +3599,7 @@ category_menu() {
     choice=$(menu "Deploy by Category" "Pick a category:" "${items[@]}") || return 0
     mapfile -t apps < <(apps_in "$choice")
     confirm "Deploy ${CAT_LABEL[$choice]}?\n\n${apps[*]}" || return 0
-    clear; deploy_many "${apps[@]}"; pause
+    clear; with_change_lock deploy_many "${apps[@]}"; pause
 }
 
 custom_selection_menu() {
@@ -3536,7 +3608,7 @@ custom_selection_menu() {
     picked=$(checklist "Choose Apps" "SPACE selects, ENTER confirms" "${items[@]}") || return 0
     [[ -n "$picked" ]] || { msg "Choose Apps" "Nothing selected. Press SPACE on an app to select it."; return 0; }
     mapfile -t apps <<< "$picked"
-    clear; deploy_many "${apps[@]}"; pause
+    clear; with_change_lock deploy_many "${apps[@]}"; pause
 }
 
 metrics_db_menu() {
@@ -3547,7 +3619,7 @@ metrics_db_menu() {
         metrics|databases) mapfile -t apps < <(apps_in "$choice") ;;
         *) apps=("$choice") ;;
     esac
-    clear; deploy_many "${apps[@]}"
+    clear; with_change_lock deploy_many "${apps[@]}"
     echo; info "Generated passwords are stored in $CREDS_FILE"
     pause
 }
@@ -3570,7 +3642,7 @@ backup_menu() {
             [[ ${#items[@]} -gt 0 ]] || { msg "Restore" "No backups available."; return 0; }
             f=$(menu "Restore" "Pick a backup (newest first):" "${items[@]}") || return 0
             confirm_danger "Restore $f?\n\nAll apps stop, current data is moved aside (not deleted), then the backup is unpacked and apps restart." \
-                && run_and_pause restore_backup "$f" ;;
+                && run_and_pause with_change_lock restore_backup "$f" ;;
         5)
             keep=$(input "Delete old backups" "Keep how many recent backups?" "$KEEP_BACKUPS") || return 0
             [[ "$keep" =~ ^[1-9][0-9]*$ ]] || { msg "Error" "Please enter a number, 1 or more."; return 0; }
@@ -3614,10 +3686,10 @@ manage_app() {
             restart|stop|start)
                 if docker "$action" "$c" >/dev/null 2>&1; then msg "$name" "Done: $action"
                 else msg "$name" "Could not $action $name — check its logs."; fi ;;
-            update)  clear; deploy_many "$name"; pause ;;
+            update)  clear; with_change_lock deploy_many "$name"; pause ;;
             stats)   docker stats --no-stream "$c" 2>&1 | show_text "Stats: $name" ;;
-            remove)  confirm "Remove $name? Its data stays in $DATA/$name." && { remove_app "$name"; return 0; } ;;
-            purge)   confirm_danger "Remove $name and DELETE $DATA/$name?\n\nThis cannot be undone." && { remove_app "$name" purge; return 0; } ;;
+            remove)  confirm "Remove $name? Its data stays in $DATA/$name." && { with_change_lock remove_app "$name"; return 0; } ;;
+            purge)   confirm_danger "Remove $name and DELETE $DATA/$name?\n\nThis cannot be undone." && { with_change_lock remove_app "$name" purge; return 0; } ;;
         esac
     done
 }
@@ -3658,15 +3730,15 @@ maintenance_menu() {
         6 "✨ Clean up Docker (unused images only; keeps containers and volumes)" \
         7 "📋 View PatFixIt log") || return 0
     case "$choice" in
-        1) run_and_pause update_containers ;;
+        1) run_and_pause with_change_lock update_containers ;;
         2) run_and_pause update_os ;;
-        3) run_and_pause compose_each restart ;;
-        4) run_and_pause compose_each stop ;;
-        5) run_and_pause compose_each up -d ;;
+        3) run_and_pause with_change_lock compose_each restart ;;
+        4) run_and_pause with_change_lock compose_each stop ;;
+        5) run_and_pause with_change_lock compose_each up -d ;;
         6) cleanup_docker --dry-run 2>&1 | show_text "Clean up: what would be removed"
            [[ -n "$(cleanup_candidates)" ]] || return 0
            confirm_danger "Remove the unused images listed?\n\nStopped containers, volumes, networks and the images kept for rollbacks are NOT touched. Removed images are downloaded again if needed." \
-               && run_and_pause cleanup_docker ;;
+               && run_and_pause with_change_lock cleanup_docker ;;
         7) tail -n 300 "$LOG_FILE" | show_text "PatFixIt Log" ;;
     esac
 }
@@ -3695,8 +3767,16 @@ advanced_menu() {
         5) val=$(input "Memory limit" "Per-container memory limit (e.g. 1g, 2g, 512m):" "$MEM_LIMIT") || return 0
            [[ "$val" =~ ^[0-9]+[mMgG]$ ]] || { msg "Error" "Use a format like 512m or 2g."; return 0; }
            set_config MEM_LIMIT "$val"; load_config; msg "Saved" "Applies when apps are next (re)deployed." ;;
-        6) uninstall ;;
+        6) with_change_lock uninstall ;;
     esac
+}
+
+remove_own_containers() {  # what compose left over. Containers of another PATFIXIT_HOME stay
+    local c
+    for c in $(docker ps -a --filter name=^patfixit_ --format '{{.Names}}'); do
+        if made_elsewhere "$c" >/dev/null; then warn "⚠️ $c belongs to another PatFixIt folder and stays"
+        else docker rm -f "$c" >/dev/null; fi
+    done
 }
 
 uninstall() {
@@ -3710,9 +3790,10 @@ uninstall() {
     fi
     clear
     compose_each down
-    docker ps -aq --filter "name=patfixit_" | xargs -r docker rm -f >/dev/null
+    remove_own_containers
+    [[ "$(head -n 1 "$HOME_FILE" 2>/dev/null)" != "$BASE" ]] || rm -f "$HOME_FILE"
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
-    rm -f "$BACKUP_CRON" "$BACKUP_BIN" "$HOME_FILE" "$HEALTH_CRON" "$HEALTH_BIN"
+    rm -f "$BACKUP_CRON" "$BACKUP_BIN" "$HEALTH_CRON" "$HEALTH_BIN"
     if [[ "$wipe" == true ]]; then
         rm -rf "${BASE:?}"
         echo "💥 PatFixIt removed and $BASE deleted."
@@ -4046,11 +4127,6 @@ main() {
     ensure_layout
     load_config
 
-    case "$cmd:${1:-}" in
-        update:--check) ;;
-        menu:*|deploy:*|deploy-all:*|update:*|remove:*|purge:*|restore:*) guard_single_home ;;
-    esac
-
     case "$cmd" in
         menu)
             [[ -t 0 && -t 1 ]] || die "The menu needs an interactive terminal. Try: $0 help"
@@ -4059,21 +4135,21 @@ main() {
             setup_host menu
             main_menu ;;
         install)    setup_host; log "✅ Ready. Run: sudo $0" ;;
-        deploy)     setup_host; deploy_many "$@" ;;
-        deploy-all) setup_host; mapfile -t _apps < <(apps_in "${CORE_CATEGORIES[@]}"); deploy_many "${_apps[@]}" ;;
-        remove)     need_docker; remove_many "" "$@" ;;
+        deploy)     setup_host; with_change_lock deploy_many "$@" ;;
+        deploy-all) setup_host; mapfile -t _apps < <(apps_in "${CORE_CATEGORIES[@]}"); with_change_lock deploy_many "${_apps[@]}" ;;
+        remove)     need_docker; with_change_lock remove_many "" "$@" ;;
         purge)      need_docker
                     ask_tty "Delete $* and ALL of their data? This cannot be undone." || die "Cancelled."
-                    remove_many purge "$@" ;;
+                    with_change_lock remove_many purge "$@" ;;
         status|urls) need_docker; status_report ;;
         backup)     if [[ "${1:-}" == --schedule ]]; then backup_schedule "${2:-}"; else backup_now; fi ;;
         merge)      need_docker; merge_cmd "$@" ;;
         verify-backup) verify_backup "$@" ;;
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
-                    restore_backup "$@" ;;
+                    with_change_lock restore_backup "$@" ;;
         update)     need_docker
-                    if [[ "${1:-}" == --check ]]; then shift; update_check "$@"; else update_containers "$@"; fi ;;
+                    if [[ "${1:-}" == --check ]]; then shift; update_check "$@"; else with_change_lock update_containers "$@"; fi ;;
         health)     case "${1:-}" in
                         "")         need_docker; health_report ;;
                         --notify)   need_docker; health_notify ;;
@@ -4090,8 +4166,8 @@ main() {
         unused)     need_docker; unused_report ;;
         migrate-store) need_docker
                     case "${1:-}" in
-                        "")        migrate_store ;;
-                        --cleanup) migrate_cleanup ;;
+                        "")        with_change_lock migrate_store ;;
+                        --cleanup) with_change_lock migrate_cleanup ;;
                         *)         die "Unknown option '$1' — use: migrate-store [--cleanup]" ;;
                     esac ;;
         cleanup)    need_docker
@@ -4100,7 +4176,7 @@ main() {
                         cleanup_docker --dry-run
                         [[ -n "$(cleanup_candidates)" ]] || exit 0
                         ask_tty "Remove these unused images?" || die "Cancelled."
-                        cleanup_docker
+                        with_change_lock cleanup_docker
                     fi ;;
     esac
 }

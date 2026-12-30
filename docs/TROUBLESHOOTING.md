@@ -36,6 +36,35 @@ Full script log: `~/patfixit/logs/patfixit.log` (under your `PATFIXIT_HOME`). Ne
 
 **Docker daemon not reachable.** `sudo systemctl start docker`, then `sudo ./patfixit.sh diagnose`.
 
+## Two PatFixIt folders on one machine
+
+"… was left alone: the container … belongs to another PatFixIt folder" means that this app was deployed from a different `PATFIXIT_HOME`. The usual cause: the script was started once as root (or by [Fleet](https://github.com/patfixit01-lab/patfixit-fleet)) and once with `sudo` by a normal user. Each has its own data, passwords and list of apps, but container names exist only once per machine.
+
+See which folder each container uses:
+
+```bash
+sudo docker ps -a --filter name=patfixit_ --format '{{.Names}}  {{.Label "com.docker.compose.project.working_dir"}}'
+```
+
+To move everything into one folder, data included, see [joining two folders](BACKUP-RESTORE.md#one-data-folder-and-joining-two). By hand instead:
+
+Choose one folder and keep it. If Fleet controls this machine, choose the folder in `/usr/local/lib/patfixit-fleet/engine.json`. Stop any PatFixIt run first, and **copy both folders to a safe place** before you change anything: each may hold data that the other doesn't.
+
+Then, for each app that uses the wrong folder (here with `/root/patfixit` as the one to keep):
+
+```bash
+sudo docker rm -f patfixit_<app>                                     # also its helpers, e.g. patfixit_immich_db. Data in the folders stays
+sudo env PATFIXIT_HOME=/root/patfixit ./patfixit.sh deploy <app>     # starts it with the data in that folder
+```
+
+From then on, always start the script with `sudo env PATFIXIT_HOME=/root/patfixit ./patfixit.sh`.
+
+`restore` refuses to start while an app on this folder's list belongs to another one. Use `remove <app>` to take it off the list; its container goes on running.
+
+## "Another PatFixIt run is changing apps"
+
+Only one run at a time deploys, updates, removes or restores apps on a machine. The message names the process and its folder. It can be Fleet, another terminal, or a menu that is still working. Wait until it has finished and try again. The lock (`/run/patfixit.lock`) is free as soon as that run ends, also when it was killed, so never delete the file.
+
 ## Disk space
 
 The full stack's images are about 32 GB, so plan for 40 GB+ free. Where the space goes, all read-only:
