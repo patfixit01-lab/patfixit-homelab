@@ -32,6 +32,21 @@ A new backup is checked before older ones are deleted. Retention keeps the last 
 
 Menu → Backup & Recovery → *Set up nightly backups* installs `/usr/local/bin/patfixit-backup` and a cron entry (`/etc/cron.d/patfixit`) for 02:00. The nightly script makes the same dumps, checksum and manifest. It stops early, with an alert, when there isn't room for a backup about the size of the newest one. If a database dump fails, the backup is still made and you get an alert. Only one backup or restore runs at a time. `diagnose` reports whether it is scheduled and how old the newest backup is.
 
+It is switched on at the first deploy. `sudo ./patfixit.sh backup --schedule off` turns it off, and `backup --schedule` on again.
+
+## One data folder, and joining two
+
+The script writes its data folder to `/etc/patfixit.home` at the first deploy. If a second folder already has apps (usually after running it both with and without `sudo`), its apps are [left alone](TROUBLESHOOTING.md#two-patfixit-folders-on-one-machine). To join it into the folder in use:
+
+```bash
+sudo ./patfixit.sh backup                                      # the folder in use
+sudo PATFIXIT_HOME=/root/patfixit ./patfixit.sh backup         # the other one
+sudo ./patfixit.sh merge /root/patfixit                        # shows what would happen, changes nothing
+sudo ./patfixit.sh merge /root/patfixit --apply
+```
+
+For an app that has data in both, choose with `--from-other APP` or `--keep-here APP`. The copy you don't choose is kept. If an app doesn't start, both folders are put back. Check addresses you saved inside apps: a moved app may get its usual port back.
+
 ## Copy backups to a second location
 
 Set `BACKUP_COPY_DIR` in `~/patfixit/config/patfixit.env` to an absolute path, for example a mounted NAS share:

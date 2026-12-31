@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="20.0.0"
+readonly VERSION="20.1.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -30,18 +30,31 @@ REAL_USER="${SUDO_USER:-${USER:-root}}"
 HOME_DIR="$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6)"
 [[ -n "$HOME_DIR" ]] || HOME_DIR="/root"
 
-BASE="${PATFIXIT_HOME:-$HOME_DIR/patfixit}"
-DATA="$BASE/data"
-CFG="$BASE/config"
-LOG_DIR="$BASE/logs"
-BACKUP="$BASE/backups"
-SECRETS="$BASE/secrets"
+# One data folder per server. It is written here at the first deploy, so that it
+# no longer depends on who runs the script.
+HOME_FILE="${PATFIXIT_HOME_FILE:-/etc/patfixit.home}"
+resolve_base() {
+    local kept=""
+    if [[ -r "$HOME_FILE" ]]; then read -r kept < "$HOME_FILE" || true; fi
+    if [[ -n "${PATFIXIT_HOME:-}" ]]; then printf '%s\n' "$PATFIXIT_HOME"
+    elif [[ -n "$kept" && -d "$kept" ]]; then printf '%s\n' "$kept"
+    else printf '%s\n' "$HOME_DIR/patfixit"; fi
+}
+BASE="$(resolve_base)"
+set_paths() {  # set_paths -> every path that follows from BASE
+    DATA="$BASE/data"
+    CFG="$BASE/config"
+    LOG_DIR="$BASE/logs"
+    BACKUP="$BASE/backups"
+    SECRETS="$BASE/secrets"
 
-ENV_FILE="$CFG/patfixit.env"      # user-editable settings
-APPS_FILE="$CFG/apps.map"         # "name port" for every deployed app
-PORTS_FILE="$CFG/ports.map"       # "name:port" reserved host ports
-CREDS_FILE="$SECRETS/credentials.env"
-LOG_FILE="$LOG_DIR/patfixit.log"
+    ENV_FILE="$CFG/patfixit.env"      # user-editable settings
+    APPS_FILE="$CFG/apps.map"         # "name port" for every deployed app
+    PORTS_FILE="$CFG/ports.map"       # "name:port" reserved host ports
+    CREDS_FILE="$SECRETS/credentials.env"
+    LOG_FILE="$LOG_DIR/patfixit.log"
+}
+set_paths
 
 NETWORK="patfixit_net"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
@@ -53,7 +66,7 @@ SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; PROXY_BIND="0.0.0.0"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
-AUTO_UPDATE="false"; SOCKET_PROXY="true"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
+NIGHTLY_BACKUP="true"; AUTO_UPDATE="false"; SOCKET_PROXY="true"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
 BACKUP_COPY_ENCRYPT=""; BACKUP_COPY_RECIPIENT=""; BACKUP_COPY_KEEP=""
 DOCKER_STORE="classic"; JOURNAL_MAX="500M"; NOTIFY_URL=""; NOTIFY_TOKEN=""
 LOG_MAX_KB=5120; LOG_KEEP=3   # a log in logs/ over this size is moved to .1, and this many older ones are kept
@@ -62,6 +75,8 @@ DOCKER_DAEMON_JSON="${PATFIXIT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
 JOURNALD_DROPIN="${PATFIXIT_JOURNALD_DROPIN:-/etc/systemd/journald.conf.d/patfixit.conf}"
 DOCKER_ROOT="${PATFIXIT_DOCKER_ROOT:-/var/lib/docker}"
 CONTAINERD_ROOT="${PATFIXIT_CONTAINERD_ROOT:-/var/lib/containerd}"
+BACKUP_CRON="${PATFIXIT_BACKUP_CRON:-/etc/cron.d/patfixit}"
+BACKUP_BIN="${PATFIXIT_BACKUP_BIN:-/usr/local/bin/patfixit-backup}"
 LOCK_FILE="${PATFIXIT_LOCK:-/run/patfixit.lock}"   # one for the machine, not for each PATFIXIT_HOME: container names are shared
 HEALTH_CRON="${PATFIXIT_HEALTH_CRON:-/etc/cron.d/patfixit-health}"
 HEALTH_BIN="${PATFIXIT_HEALTH_BIN:-/usr/local/bin/patfixit-health}"
@@ -638,7 +653,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|SOCKET_PROXY|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|BACKUP_COPY_KEEP|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|SOCKET_PROXY|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|BACKUP_COPY_KEEP|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN|NIGHTLY_BACKUP)
                 printf -v "$key" '%s' "$val" ;;
             PIN_*) read_pin "$key" "$val" "$1 line $n" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
@@ -748,7 +763,7 @@ EOF
 }
 
 # Keeps the installed cron scripts in step with this version and its settings
-refresh_nightly_script() { refresh_installed_script /usr/local/bin/patfixit-backup nightly_backup_script "nightly backup script"; }
+refresh_nightly_script() { refresh_installed_script "$BACKUP_BIN" nightly_backup_script "nightly backup script"; }
 refresh_health_script()  { refresh_installed_script "$HEALTH_BIN" health_check_script "health check script"; }
 
 refresh_installed_script() {  # refresh_installed_script FILE GENERATOR LABEL -> rewrites FILE only if its content changed
@@ -1275,7 +1290,226 @@ app_url() {  # app_url NAME PORT
     esac
 }
 
+# ========================= MERGE TWO FOLDERS =========================
+apps_of() { awk 'NF {print $1}' "$1/config/apps.map" 2>/dev/null; }
+same_fs() { [[ "$(stat -c %d "$1")" == "$(stat -c %d "$2")" ]]; }
+
+key_owner() {  # key_owner KEY APP... -> the app whose password this is, or nothing
+    local key=$1 app prefix best=""; shift
+    [[ "$key" != AP_* ]] || { echo activepieces; return; }
+    for app in "$@"; do
+        prefix=${app^^}; prefix=${prefix//-/_}_
+        [[ "$key" != "$prefix"* || ${#app} -le ${#best} ]] || best=$app
+    done
+    [[ -z "$best" ]] || echo "$best"
+}
+
+folder_backed_up() {  # folder_backed_up DIR -> DIR has a checked backup from the last 24 hours with all its apps
+    # Local copies of every path, so that the helpers look at DIR while this runs
+    local BASE=$1 DATA CFG LOG_DIR BACKUP SECRETS ENV_FILE APPS_FILE PORTS_FILE CREDS_FILE LOG_FILE
+    local app found file=""
+    set_paths
+    for app in $(deployed_apps); do
+        needs_backup "$app" || continue
+        found=$(usable_backup "$app") || return 1
+        [[ -n "$found" ]] || return 1
+        file=$found
+    done
+    [[ -z "$file" ]] || verify_backup "$file" >/dev/null 2>&1
+}
+
+merge_plan() {  # merge_plan OTHER [--from-other APP]... [--keep-here APP]... -> prints it; 0 only if it could run
+    local other=$1 app key value ok=0; shift
+    declare -A choice=()
+    while (( $# > 1 )); do
+        case "$1" in
+            --from-other) choice[$2]="take other" ;;
+            --keep-here)  choice[$2]="keep here" ;;
+            *) error "❌ Unknown option: $1"; return 1 ;;
+        esac
+        shift 2
+    done
+    (( $# == 0 )) || { error "❌ Unknown option: $1"; return 1; }
+    [[ -s "$other/config/apps.map" ]] || { error "❌ $other isn't a PatFixIt folder with apps"; return 1; }
+    [[ "$(realpath -m -- "$other")" != "$(realpath -m -- "$BASE")" ]] || { error "❌ $other is the folder already in use"; return 1; }
+
+    echo "Merge $other into $BASE:"
+    for app in $(apps_of "$other"); do
+        if [[ ! -e "$DATA/$app" && -z "$(app_port_of "$app")" ]]; then printf '  %-22s move\n' "$app"
+        elif [[ -n "${choice[$app]:-}" ]]; then printf '  %-22s %s\n' "$app" "${choice[$app]}"
+        else printf '  %-22s CONFLICT: add --from-other %s or --keep-here %s\n' "$app" "$app" "$app"; ok=1
+        fi
+    done
+
+    while IFS='=' read -r key value; do
+        [[ -n "$key" ]] || continue
+        grep -q "^$key=" "$CREDS_FILE" 2>/dev/null || continue
+        grep -qxF -- "$key=$value" "$CREDS_FILE" && continue
+        # shellcheck disable=SC2046  # one app per word
+        [[ -n "$(key_owner "$key" $( { apps_of "$other"; apps_of "$BASE"; } | sort -u))" ]] \
+            || { error "❌ $key differs between the two folders and belongs to no single app. Make them agree first."; ok=1; }
+    done < "$other/secrets/credentials.env"
+
+    for app in "$other" "$BASE"; do
+        folder_backed_up "$app" || { error "❌ $app has no checked backup of all its apps from the last 24 hours. Run: sudo PATFIXIT_HOME=$app $0 backup"; ok=1; }
+    done
+
+    if ! same_fs "$other" "$BASE"; then
+        local need free
+        need=$(du -sk "$other/data" | awk '{print $1}'); free=$(free_kb "$BASE")
+        (( ${free:-0} > need + 102400 )) || { error "❌ Not enough space in $BASE to hold $other"; ok=1; }
+    fi
+    return "$ok"
+}
+
+# --- the merge itself. Every step is written into MERGE_UNDO before it is done, and nothing is deleted
+# that does not still exist somewhere else.
+MERGE_UNDO=(); MERGE_SAVED=""
+declare -gA MERGE_WAS=()
+
+running_from() {  # running_from APP DEFAULT -> the folder its container was started from
+    local dir
+    dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "patfixit_$1" 2>/dev/null) || dir=""
+    if [[ "$dir" == */data/"$1" ]]; then echo "$dir"; else echo "$2"; fi
+}
+compose_in() { local d=$1; shift; [[ ! -f "$d/docker-compose.yml" ]] || (cd "$d" && "${COMPOSE[@]}" "$@" >> "$LOG_FILE" 2>&1); }
+
+merge_move() {  # merge_move SRC DST STAMP -> DST must not exist. Across disks the source is kept, renamed
+    local src=$1 dst=$2 stamp=$3
+    [[ -e "$src" ]] || return 0
+    [[ ! -e "$dst" ]] || { error "❌ $dst is in the way"; return 1; }
+    if same_fs "$src" "$(dirname "$dst")"; then
+        MERGE_UNDO+=("back|$dst|$src"); mv "$src" "$dst"
+    else
+        MERGE_UNDO+=("drop|$dst.partial|$src" "drop|$dst|$src")
+        cp -a "$src" "$dst.partial" && mv "$dst.partial" "$dst" || return 1
+        MERGE_UNDO+=("back|$src.before-merge-$stamp|$src"); mv "$src" "$src.before-merge-$stamp"
+    fi
+}
+
+merge_rollback() {  # merge_rollback PROBLEM -> both folders as they were, and the apps started again
+    local i kind a b app
+    error "❌ $1 — putting both folders back and starting the apps"
+    for app in "${!MERGE_WAS[@]}"; do compose_in "$DATA/${MERGE_WAS[$app]%%|*}" down || true; done
+    for (( i = ${#MERGE_UNDO[@]} - 1; i >= 0; i-- )); do
+        IFS='|' read -r kind a b <<< "${MERGE_UNDO[i]}"
+        case "$kind" in
+            back) [[ ! -e "$a" || -e "$b" ]] || mv "$a" "$b" || error "❌ Could not move $a back to $b" ;;
+            drop) [[ ! -e "$b" ]] || rm -rf -- "${a:?}" ;;
+            copy) cp -a "$a" "$b" || error "❌ Could not restore $b" ;;
+        esac
+    done
+    for app in "${!MERGE_WAS[@]}"; do compose_in "${MERGE_WAS[$app]#*|}" up -d || error "❌ Could not start ${MERGE_WAS[$app]%%|*}"; done
+}
+
+merge_settings() {  # merge_settings OTHER APP... -> ports and passwords of the apps that come from OTHER
+    local other=$1 app port key value owner; shift
+    for app in "$@"; do
+        port=$(awk -v n="$app" '$1 == n {print $2; exit}' "$other/config/apps.map")
+        record_app "$app" "$port"
+        sed -i "/^$app:/d" "$PORTS_FILE"
+        [[ "$port" == - ]] || echo "$app:$port" >> "$PORTS_FILE"
+    done
+    while IFS='=' read -r key value; do
+        [[ -n "$key" ]] || continue
+        if ! grep -q "^$key=" "$CREDS_FILE"; then echo "$key=$value" >> "$CREDS_FILE"; continue; fi
+        # shellcheck disable=SC2046  # one app per word
+        owner=$(key_owner "$key" $( { apps_of "$other"; deployed_apps; } | sort -u))
+        [[ " $* " == *" $owner "* && -n "$owner" ]] || continue
+        { grep -v "^$key=" "$CREDS_FILE"; echo "$key=$value"; } > "$CREDS_FILE.new" || true
+        cat "$CREDS_FILE.new" > "$CREDS_FILE"; rm -f "$CREDS_FILE.new"
+    done < "$other/secrets/credentials.env"
+}
+
+merge_usual_port() {  # merge_usual_port APP -> back to the catalog's port when it is free
+    local app=$1 now want=${APP_PORT[$1]:--} f="$DATA/$1/docker-compose.yml"
+    now=$(app_port_of "$app")
+    [[ "$want" != - && "$now" != - && "$want" != "$now" && -f "$f" ]] || return 0
+    ! port_reserved "$want" && ! port_in_use "$want" || return 0
+    grep -qE "\"[0-9.]+:${now}[:\"]" "$f" || return 0
+    sed -i -E "s/(\"[0-9.]+):$now([:\"])/\1:$want\2/" "$f" || return 1
+    record_app "$app" "$want"
+    sed -i "s/^$app:.*/$app:$want/" "$PORTS_FILE"
+    info "ℹ️ $app is back on port $want (it was on $now)"
+}
+
+merge_apply() {  # merge_apply OTHER [--from-other APP]... [--keep-here APP]... -> after merge_plan said yes
+    local other=$1 app stamp f text failed="" ; shift
+    local -A choice=()
+    local incoming=() affected=() first=" ${APP_NEEDS[*]} "
+    while (( $# > 1 )); do choice[$2]=${1#--}; shift 2; done
+    stamp=$(date +%F_%H%M%S)
+    MERGE_UNDO=(); declare -gA MERGE_WAS=(); MERGE_SAVED="$BASE/merge-$stamp"
+    # Apps that others need go first
+    for app in $(apps_of "$other"); do [[ "$first" != *" $app "* ]] || affected+=("$app"); done
+    for app in $(apps_of "$other"); do [[ "$first" == *" $app "* ]] || affected+=("$app"); done
+    for app in "${affected[@]}"; do
+        if [[ ! -e "$DATA/$app" && -z "$(app_port_of "$app")" ]]; then
+            incoming+=("$app"); MERGE_WAS[$app]="$app|$(running_from "$app" "$other/data/$app")"
+        else
+            [[ "${choice[$app]:-}" != from-other ]] || incoming+=("$app")
+            MERGE_WAS[$app]="$app|$(running_from "$app" "$DATA/$app")"
+        fi
+    done
+
+    if ! { mkdir -p "$MERGE_SAVED" && cp -a "$CFG" "$MERGE_SAVED/config" && cp -a "$SECRETS" "$MERGE_SAVED/secrets"; }; then
+        error "❌ Could not save the settings first. Nothing was changed."; return 1
+    fi
+    MERGE_UNDO=("copy|$MERGE_SAVED/config/.|$CFG" "copy|$MERGE_SAVED/secrets/.|$SECRETS")
+    trap 'trap "" INT TERM HUP; merge_rollback "Merge interrupted"; exit 130' INT TERM HUP
+
+    for app in "${affected[@]}"; do
+        compose_in "${MERGE_WAS[$app]#*|}" down || { failed="Could not stop $app"; break; }
+    done
+    if [[ -z "$failed" ]]; then
+        for app in "${incoming[@]}"; do
+            if [[ -e "$DATA/$app" ]]; then  # our copy steps aside
+                MERGE_UNDO+=("back|$DATA/$app.before-merge-$stamp|$DATA/$app")
+                mv "$DATA/$app" "$DATA/$app.before-merge-$stamp" || { failed="Could not set $app aside"; break; }
+            fi
+            merge_move "$other/data/$app" "$DATA/$app" "$stamp" || { failed="Could not move $app"; break; }
+            for f in "$DATA/$app"/docker-compose*.yml; do
+                [[ -f "$f" ]] || continue
+                cp -a "$f" "$MERGE_SAVED/$app.$(basename "$f")" && MERGE_UNDO+=("copy|$MERGE_SAVED/$app.$(basename "$f")|$f")
+                text=$(<"$f"); printf '%s\n' "${text//"$other/"/"$BASE/"}" > "$f" || failed="Could not update $f"
+            done
+        done
+    fi
+    [[ -n "$failed" ]] || merge_settings "$other" "${incoming[@]}" || failed="Could not merge the settings"
+    if [[ -z "$failed" ]]; then
+        for app in "${incoming[@]}"; do merge_usual_port "$app" || { failed="Could not set the port of $app"; break; }; done
+    fi
+    if [[ -z "$failed" ]]; then
+        for app in "${affected[@]}"; do compose_in "$DATA/$app" up -d || { failed="$app did not start"; break; }; done
+    fi
+    if [[ -z "$failed" ]] && ! mv "$other/config/apps.map" "$other/config/apps.map.before-merge-$stamp"; then
+        failed="Could not retire the other folder"
+    fi
+    if [[ -n "$failed" ]]; then merge_rollback "$failed"; trap - INT TERM HUP; return 1; fi
+    trap - INT TERM HUP
+    printf '%s\n' "$BASE" > "$HOME_FILE" 2>/dev/null || warn "⚠️ Could not write $HOME_FILE"
+    log "✅ Merged. The other folder is kept in $other, and the old settings in $MERGE_SAVED."
+    log "   Check that every app opens with your data, then run: sudo $0 backup"
+}
+
+merge_cmd() {  # merge_cmd OTHER [choices] [--apply] -> shows the plan; --apply does it
+    local a apply=false args=()
+    for a in "$@"; do if [[ "$a" == --apply ]]; then apply=true; else args+=("$a"); fi; done
+    (( ${#args[@]} )) || { error "❌ Which folder? Use: merge FOLDER [--apply]"; return 1; }
+    merge_plan "${args[@]}" || return 1
+    [[ "$apply" == true ]] || { info "Nothing was changed. Add --apply to do it."; return 0; }
+    ask_tty "Merge ${args[0]} into $BASE? Its apps stop for a moment." || die "Cancelled."
+    with_change_lock with_backup_lock merge_apply "${args[@]}"
+}
+
+
+record_home() {  # the first folder to deploy stays the one used
+    [[ $EUID -eq 0 || -n "${PATFIXIT_HOME_FILE:-}" ]] || return 0
+    [[ -s "$HOME_FILE" ]] || printf '%s\n' "$BASE" > "$HOME_FILE" || warn "⚠️ Could not write $HOME_FILE"
+}
+
 record_app() {
+    record_home
     sed -i "/^$1 /d" "$APPS_FILE"
     echo "$1 $2" >> "$APPS_FILE"
 }
@@ -1706,7 +1940,7 @@ not_foreign() {  # not_foreign NAME -> 1 with a message when the app belongs to 
     local owner; owner=$(foreign_owner "$1") || return 0
     # Names are the same in every PATFIXIT_HOME: going on would replace that container and start with this folder's data
     error "❌ $1 was left alone: the container ${owner%% *} belongs to another PatFixIt folder, ${owner#* }"
-    error "   To work on it there: sudo env PATFIXIT_HOME=$(dirname "$(dirname "${owner#* }")") $0 ...   More: docs/TROUBLESHOOTING.md"
+    error "   To work on it there: sudo env PATFIXIT_HOME=$(dirname "$(dirname "${owner#* }")") $0 ...   To join the two: $0 merge FOLDER. More: docs/TROUBLESHOOTING.md"
     return 1
 }
 
@@ -1847,6 +2081,7 @@ deploy_many() {  # deploy_many APP... ; returns 1 if any failed
         docker image prune -f >/dev/null 2>&1 || true
     done
     echo >&2
+    nightly_by_default
     log "Done: ${ok}/${total} deployed"
     if [[ ${#failed[@]} -gt 0 ]]; then
         error "Failed: ${failed[*]}"
@@ -2669,17 +2904,37 @@ copy_backup_offsite "\$ARCHIVE" || { echo "\$(date '+%F %T') backup copy to \$BA
 EOF
 }
 
-setup_automated_backups() {
-    log "💾 Setting up nightly backups..."
-    (umask 077; nightly_backup_script > /usr/local/bin/patfixit-backup) || { error "❌ Could not write /usr/local/bin/patfixit-backup"; return 1; }
-    chmod 700 /usr/local/bin/patfixit-backup   # can hold NOTIFY_TOKEN
+install_backup_cron() {  # the nightly job for this data folder
+    (umask 077; nightly_backup_script > "$BACKUP_BIN") || { error "❌ Could not write $BACKUP_BIN"; return 1; }
+    chmod 700 "$BACKUP_BIN"   # can hold NOTIFY_TOKEN
 
     # /etc/cron.d is idempotent — re-running this never adds duplicate jobs
-    echo "0 2 * * * root /usr/local/bin/patfixit-backup >> $LOG_DIR/backup.log 2>&1" > /etc/cron.d/patfixit
-    chmod 644 /etc/cron.d/patfixit
+    echo "0 2 * * * root $BACKUP_BIN >> $LOG_DIR/backup.log 2>&1" > "$BACKUP_CRON"
+    chmod 644 "$BACKUP_CRON"
     have crontab || warn "⚠️ cron doesn't seem to be installed — install it so the nightly job runs"
 
     log "✅ Nightly backup at 02:00 (keeps $KEEP_BACKUPS). Log: $LOG_DIR/backup.log"
+    [[ -n "$BACKUP_COPY_DIR" ]] || warn "⚠️ Backups stay on the same disk as your apps. Set BACKUP_COPY_DIR in $ENV_FILE"
+}
+
+nightly_by_default() {  # after a deploy, unless switched off or a job is already there
+    [[ "$NIGHTLY_BACKUP" != false && ! -e "$BACKUP_CRON" && ! -e "$BACKUP_BIN" ]] || return 0
+    [[ $EUID -eq 0 || -n "${PATFIXIT_BACKUP_CRON:-}" ]] || return 0
+    install_backup_cron || true
+}
+
+backup_schedule() {  # backup_schedule [off]
+    if [[ "${1:-}" == off ]]; then
+        rm -f "$BACKUP_CRON" "$BACKUP_BIN"; set_config NIGHTLY_BACKUP false
+        log "✅ Nightly backups turned off"
+    else
+        set_config NIGHTLY_BACKUP true; install_backup_cron
+    fi
+}
+
+setup_automated_backups() {
+    log "💾 Setting up nightly backups..."
+    backup_schedule || return 1
     with_change_lock deploy_app duplicati || true
 }
 
@@ -3037,7 +3292,7 @@ health_report() {  # returns 1 if an app is down or the disk is nearly full (use
     if (( disk > 10 )); then echo "✅ Disk: ${disk}GB free"; else echo "⚠️ Disk: only ${disk}GB free"; rc=1; fi
     if (( mem > 1024 )); then echo "✅ Memory: ${mem}MB available"; else echo "⚠️ Memory: only ${mem}MB available"; fi
     if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then echo "✅ Internet reachable"; else echo "⚠️ Internet not reachable"; fi
-    if [[ -f /etc/cron.d/patfixit ]]; then echo "✅ Nightly backups enabled"; else echo "ℹ️ Nightly backups not set up"; fi
+    if [[ -f "$BACKUP_CRON" ]]; then echo "✅ Nightly backups enabled"; else echo "ℹ️ Nightly backups not set up"; fi
     if [[ -f "$HEALTH_CRON" ]]; then echo "✅ Scheduled health checks enabled"; else echo "ℹ️ Scheduled health checks not set up (sudo $0 health --schedule 15)"; fi
     if [[ -n "$NOTIFY_URL" ]]; then echo "✅ Alerts go to $(notify_target)"; else echo "ℹ️ No alerts (set NOTIFY_URL in $ENV_FILE)"; fi
     return "$rc"
@@ -3144,7 +3399,7 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
     if [[ -s "$BASE/.backup.paused" && -z "$(paused_apps)" ]]; then
         diag_warn "An interrupted backup left these offline: $(cut -d' ' -f1 "$BASE/.backup.paused" | xargs). Bring them back: sudo $0 health"
     fi
-    if [[ -f /etc/cron.d/patfixit ]]; then diag_ok "Nightly backups are scheduled"; else diag_warn "Nightly backups are not set up"; fi
+    if [[ -f "$BACKUP_CRON" ]]; then diag_ok "Nightly backups are scheduled"; else diag_warn "Nightly backups are not set up"; fi
     if [[ -n "$BACKUP_COPY_DIR" ]]; then
         if [[ ! -d "$BACKUP_COPY_DIR" || ! -w "$BACKUP_COPY_DIR" ]]; then diag_fail "Second copy: $BACKUP_COPY_DIR is missing or not writable — is the share mounted?"
         elif have mountpoint && ! mountpoint -q "$BACKUP_COPY_DIR"; then diag_warn "Second copy: $BACKUP_COPY_DIR isn't a mount point, so it may be on this server's own disk"
@@ -3536,8 +3791,9 @@ uninstall() {
     clear
     compose_each down
     remove_own_containers
+    [[ "$(head -n 1 "$HOME_FILE" 2>/dev/null)" != "$BASE" ]] || rm -f "$HOME_FILE"
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
-    rm -f /etc/cron.d/patfixit /usr/local/bin/patfixit-backup "$HEALTH_CRON" "$HEALTH_BIN"
+    rm -f "$BACKUP_CRON" "$BACKUP_BIN" "$HEALTH_CRON" "$HEALTH_BIN"
     if [[ "$wipe" == true ]]; then
         rm -rf "${BASE:?}"
         echo "💥 PatFixIt removed and $BASE deleted."
@@ -3791,6 +4047,10 @@ Commands:
   list                 Show all available apps
   status | urls        Show deployed apps, state and URLs
   backup               Create a backup now
+  backup --schedule [off]
+                       Nightly backup on (the default after the first deploy) or off
+  merge FOLDER [--from-other APP] [--keep-here APP] [--apply]
+                       Join a second data folder into this one. Without --apply it only shows what would happen
   verify-backup [file] [--full] [--identity KEY]
                        Check a backup: checksum, contents, database dumps (default: newest);
                        --full also test-restores it into a scratch folder; --identity decrypts a .age copy
@@ -3843,6 +4103,7 @@ main() {
     # Catch typos before installing or changing anything
     case "$cmd" in
         menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused|migrate-store|notify-test) ;;
+        merge) [[ $# -gt 0 ]] || { usage >&2; die "'merge' needs the other folder after it"; } ;;
         deploy|remove|purge|restore|logs|nettest) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
@@ -3853,9 +4114,11 @@ main() {
     fi
     case "$cmd:$*" in
         cleanup:|cleanup:--dry-run|inventory:|inventory:--tsv) ;;
+        backup:|backup:--schedule|"backup:--schedule off") ;;
+        backup:*)    die "Unknown option '$*' — use: backup [--schedule [off]]" ;;
         cleanup:*)   die "Unknown option '$*' — use: cleanup [--dry-run]" ;;
         inventory:*) die "Unknown option '$*' — use: inventory [--tsv]" ;;
-        menu:?*|install:?*|deploy-all:?*|status:?*|urls:?*|backup:?*|diagnose:?*|sysinfo:?*|unused:?*|notify-test:?*)
+        menu:?*|install:?*|deploy-all:?*|status:?*|urls:?*|diagnose:?*|sysinfo:?*|unused:?*|notify-test:?*)
             die "'$cmd' takes no options (got: $*)" ;;
     esac
 
@@ -3879,7 +4142,8 @@ main() {
                     ask_tty "Delete $* and ALL of their data? This cannot be undone." || die "Cancelled."
                     with_change_lock remove_many purge "$@" ;;
         status|urls) need_docker; status_report ;;
-        backup)     backup_now ;;
+        backup)     if [[ "${1:-}" == --schedule ]]; then backup_schedule "${2:-}"; else backup_now; fi ;;
+        merge)      need_docker; merge_cmd "$@" ;;
         verify-backup) verify_backup "$@" ;;
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."

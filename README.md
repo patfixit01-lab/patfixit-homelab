@@ -76,6 +76,8 @@ sudo ./patfixit.sh urls
 sudo ./patfixit.sh backup               # back up now (+ .sha256 and .manifest)
 sudo ./patfixit.sh verify-backup        # check the newest backup: checksum, contents, DB dumps
 sudo ./patfixit.sh verify-backup --full # ...and test-restore it into a scratch folder
+sudo ./patfixit.sh backup --schedule off # nightly backup off (it is switched on at the first deploy)
+sudo ./patfixit.sh merge /root/patfixit  # two data folders? show how they'd be joined (--apply does it)
 sudo ./patfixit.sh health               # exit code 1 = app down or disk low
 sudo ./patfixit.sh health --schedule 15  # check every 15 min from cron, alert only when something changes (off = stop)
 sudo ./patfixit.sh notify-test          # send a test alert to NOTIFY_URL

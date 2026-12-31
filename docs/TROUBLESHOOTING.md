@@ -46,6 +46,8 @@ See which folder each container uses:
 sudo docker ps -a --filter name=patfixit_ --format '{{.Names}}  {{.Label "com.docker.compose.project.working_dir"}}'
 ```
 
+To move everything into one folder, data included, see [joining two folders](BACKUP-RESTORE.md#one-data-folder-and-joining-two). By hand instead:
+
 Choose one folder and keep it. If Fleet controls this machine, choose the folder in `/usr/local/lib/patfixit-fleet/engine.json`. Stop any PatFixIt run first, and **copy both folders to a safe place** before you change anything: each may hold data that the other doesn't.
 
 Then, for each app that uses the wrong folder (here with `/root/patfixit` as the one to keep):

@@ -16,6 +16,7 @@ case "$*" in
     "compose version"*) exit 0 ;;
     "compose --help") [[ -z "${FAKE_PULL:-}" ]] || echo "      --progress string  Set type of progress output (auto, tty, plain, json, quiet)" ;;
     "compose --progress json pull") cat "$FAKE_PULL"; sleep "${FAKE_PULL_SECONDS:-0}"; exit "${FAKE_PULL_RC:-0}" ;;
+    "compose up"*) [[ "${PWD##*/}" != "${FAKE_FAIL_UP:-none}" ]] || exit 1 ;;
     "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
     "manifest inspect"*) [[ -n "${FAKE_MANIFEST:-}" ]] && cat "$FAKE_MANIFEST" ;;
     "image inspect "[!-]*) [[ -z "${FAKE_NO_IMAGE:-}" ]] || exit 1 ;;
@@ -28,12 +29,16 @@ esac
 exit 0
 STUB
 chmod +x "$TMP/bin/docker"
+# No listeners: the tests must not depend on what this machine runs. Port tests define their own ss.
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/ss"; chmod +x "$TMP/bin/ss"
 
 pass=0; fail=0; n=0
 t() {  # t DESCRIPTION SNIPPET  (the snippet's exit code decides)
     local out; n=$((n + 1))
     if out=$(env PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/docker.log" PATFIXIT_HOME="$TMP/home$n" PATFIXIT_IP=192.0.2.10 \
-        PATFIXIT_STARTUP_WAIT=2 NON_INTERACTIVE=true PATFIXIT_LOCK="$TMP/change.lock" SCRIPT="$SCRIPT" TMP="$TMP" \
+        PATFIXIT_HOME_FILE="$TMP/homefile$n" OTHER="$TMP/other$n" \
+        PATFIXIT_BACKUP_CRON="$TMP/cron$n" PATFIXIT_BACKUP_BIN="$TMP/nightly$n" \
+        PATFIXIT_LOCK="$TMP/change.lock" PATFIXIT_STARTUP_WAIT=2 NON_INTERACTIVE=true SCRIPT="$SCRIPT" TMP="$TMP" \
         bash -c 'source "$SCRIPT"; ensure_layout; load_config; detect_compose
                  '"$2" 2>&1 < /dev/null); then
         pass=$((pass + 1)); echo "ok   $1"
@@ -950,6 +955,53 @@ t "logs: 4 MB is not yet too big"           'head -c 4000000 /dev/zero > "$LOG_F
 t "logs: the nightly script rotates them too" 'nightly_backup_script > "$BASE/nightly"; head -c 6000000 /dev/zero > "$LOG_DIR/backup.log"; bash "$BASE/nightly" >> "$LOG_DIR/backup.log" 2>&1 && [[ -e $LOG_DIR/backup.log.1 && $(list_backups | wc -l) -eq 1 ]] && grep -aq "backup OK" "$LOG_DIR/backup.log.1"'
 t "logs: so does the scheduled health check" 'health_check_script > "$BASE/health"; head -c 6000000 /dev/zero > "$LOG_DIR/health.log"; bash "$BASE/health" >/dev/null 2>&1; [[ -e $LOG_DIR/health.log.1 && ! -s $LOG_DIR/health.log ]]'
 t "logs: a folder that can't be written doesn't stop anything" 'mv() { return 1; }; LOG_MAX_KB=1; head -c 2000 /dev/zero | tr "\0" x > "$LOG_FILE"; ensure_layout && [[ $(stat -c %s "$LOG_FILE") -eq 2000 ]]'
+
+# --- 20.1.0: one data folder per server
+base_of='bash -c "source \"$SCRIPT\"; echo \$BASE"'
+t "home: the recorded folder is used"      'mkdir "$TMP/kept$$"; echo "$TMP/kept$$" > "$PATFIXIT_HOME_FILE"; [[ $(unset PATFIXIT_HOME; '"$base_of"') == "$TMP/kept$$" ]]'
+t "home: PATFIXIT_HOME wins over it"       'echo "$TMP" > "$PATFIXIT_HOME_FILE"; [[ $('"$base_of"') == "$PATFIXIT_HOME" ]]'
+t "home: a recorded folder that is gone is ignored" 'echo "$TMP/nope" > "$PATFIXIT_HOME_FILE"; [[ $(unset PATFIXIT_HOME; '"$base_of"') == */patfixit ]]'
+t "home: a deploy records it"              'deploy_many ntfy && [[ $(cat "$PATFIXIT_HOME_FILE") == "$BASE" ]]'
+
+# --- 20.1.0: merge preview. O is the other folder; "other" deploys apps there and backs it up.
+M='require_root() { :; }; O=$OTHER
+other() { PATFIXIT_HOME=$O PATFIXIT_HOME_FILE=/dev/null APPS="$*" bash -c "source \"\$SCRIPT\"; ensure_layout; load_config; detect_compose; deploy_many \$APPS && backup_now" >/dev/null 2>&1; }
+snap() { find "$O" "$BASE" -type f ! -path "*/logs/*" ! -name .backup.lock -exec md5sum {} + | sort; }
+'
+t "merge: an app only in the other folder moves" "$M"'other ntfy; deploy_many dozzle; backup_now; before=$(snap); out=$(main merge "$O" 2>&1) || { echo "$out"; exit 1; }; grep -qE "ntfy +move" <<< "$out" && [[ $(snap) == "$before" ]]'
+t "merge: an app in both needs a choice"   "$M"'other ntfy; deploy_many ntfy; backup_now; out=$( (main merge "$O") 2>&1 ) && exit 1; grep -qE "ntfy +CONFLICT" <<< "$out"'
+t "merge: the choice settles it"           "$M"'other ntfy; deploy_many ntfy; backup_now; out=$(main merge "$O" --from-other ntfy 2>&1) && grep -qE "ntfy +take other" <<< "$out" && out=$(main merge "$O" --keep-here ntfy 2>&1) && grep -qE "ntfy +keep here" <<< "$out"'
+t "merge: an ownerless password that differs stops it" "$M"'other ntfy; echo X_SHARED=aaa111 >> "$CREDS_FILE"; echo X_SHARED=bbb222 >> "$O/secrets/credentials.env"; backup_now; out=$( (main merge "$O") 2>&1 ) && exit 1; grep -q X_SHARED <<< "$out" && ! grep -qE "aaa111|bbb222" <<< "$out"'
+t "merge: a moving apps own password may differ" "$M"'other ntfy; echo NTFY_PASSWORD=aaa >> "$CREDS_FILE"; echo NTFY_PASSWORD=bbb >> "$O/secrets/credentials.env"; backup_now; (main merge "$O") >/dev/null 2>&1'
+t "merge: without a backup of the other folder it refuses" "$M"'other ntfy; rm -f "$O"/backups/*; deploy_many dozzle; backup_now; out=$( (main merge "$O") 2>&1 ) && exit 1; grep -q "backup" <<< "$out" && grep -qF "$O" <<< "$out"'
+t "merge: a damaged backup is refused"     "$M"'other ntfy; for f in "$O"/backups/*.tar.gz; do echo junk > "$f"; done; deploy_many dozzle; backup_now; ! (main merge "$O") >/dev/null 2>&1'
+t "merge: too little space across disks"   "$M"'other ntfy; deploy_many dozzle; backup_now; same_fs() { false; }; free_kb() { echo 1; }; out=$( (main merge "$O") 2>&1 ) && exit 1; grep -qi "space" <<< "$out"'
+t "merge: a folder without apps is refused" "$M"'mkdir -p "$O"; ! (main merge "$O") >/dev/null 2>&1 && ! (main merge "$BASE") >/dev/null 2>&1'
+
+# --- 20.1.0: merge --apply. ask_tty is not asked under NON_INTERACTIVE.
+M2="$M"'snap() { find "$O" "$BASE" -type f ! -path "*/logs/*" ! -path "*/merge-*" ! -name .backup.lock -exec md5sum {} + | sort; }
+apps() { main merge "$O" --apply "$@"; }
+'
+t "merge apply: an app moves with its files and settings" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; echo NTFY_PASSWORD=abc >> "$O/secrets/credentials.env"; deploy_many dozzle; backup_now; apps >/dev/null 2>&1 || exit 1
+    [[ $(cat "$DATA/ntfy/marker") == theirs && ! -e $O/data/ntfy ]] && grep -q "^ntfy " "$APPS_FILE" && grep -q "^ntfy:" "$PORTS_FILE" && grep -qx NTFY_PASSWORD=abc "$CREDS_FILE" && ! grep -rqF "$O/" "$DATA/ntfy/docker-compose.yml" && [[ ! -e $O/config/apps.map && -n $(ls "$O"/config/apps.map.before-merge-*) ]]'
+t "merge apply: take other keeps our copy aside" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; deploy_many ntfy; echo ours > "$DATA/ntfy/marker"; backup_now; apps --from-other ntfy >/dev/null 2>&1 || exit 1; [[ $(cat "$DATA/ntfy/marker") == theirs && $(cat "$DATA"/ntfy.before-merge-*/marker) == ours ]]'
+t "merge apply: keep here leaves the other copy where it is" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; deploy_many ntfy; echo ours > "$DATA/ntfy/marker"; backup_now; apps --keep-here ntfy >/dev/null 2>&1 || exit 1; [[ $(cat "$DATA/ntfy/marker") == ours && $(cat "$O/data/ntfy/marker") == theirs && ! -e $O/config/apps.map ]]'
+t "merge apply: a moved app gets its usual port back" "$M2"'mkdir -p "$O/config"; echo "ntfy:9999" > "$O/config/ports.map"; other ntfy; deploy_many dozzle; backup_now; apps >/dev/null 2>&1 || exit 1; [[ $(app_port_of ntfy) == "${APP_PORT[ntfy]}" ]] && grep -q ":${APP_PORT[ntfy]}:" "$DATA/ntfy/docker-compose.yml" && ! grep -q ":9999:" "$DATA/ntfy/docker-compose.yml"'
+t "merge apply: and keeps its own when that is taken" "$M2"'mkdir -p "$O/config"; echo "ntfy:9999" > "$O/config/ports.map"; other ntfy; deploy_many dozzle; backup_now; echo "x:${APP_PORT[ntfy]}" >> "$PORTS_FILE"; apps >/dev/null 2>&1 || exit 1; [[ $(app_port_of ntfy) == 9999 ]]'
+t "merge apply: another disk copies and keeps the source" "$M2"'other ntfy; echo theirs > "$O/data/ntfy/marker"; deploy_many dozzle; backup_now; same_fs() { false; }; apps >/dev/null 2>&1 || exit 1; [[ $(cat "$DATA/ntfy/marker") == theirs && $(cat "$O"/data/ntfy.before-merge-*/marker) == theirs ]]'
+t "merge apply: an app that will not start puts both folders back" "$M2"'other ntfy; deploy_many ntfy; backup_now; before=$(snap); export FAKE_FAIL_UP=ntfy; (apps --from-other ntfy) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
+t "merge apply: so does an interruption halfway" "$M2"'other ntfy; deploy_many dozzle; backup_now; before=$(snap); merge_settings() { kill -TERM "$BASHPID"; }; (apps) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
+t "merge apply: not while another run changes apps" "$M2"'other ntfy; deploy_many dozzle; backup_now; before=$(snap); exec 8>> "$LOCK_FILE"; flock -n 8 || exit 1; (apps) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
+t "merge apply: a refused preview changes nothing" "$M2"'other ntfy; deploy_many ntfy; backup_now; before=$(snap); (apps) >/dev/null 2>&1 && exit 1; [[ $(snap) == "$before" ]]'
+
+# --- 20.1.0: nightly backup on by default
+R='require_root() { :; }; '
+t "nightly: the first deploy switches it on" 'deploy_many ntfy && grep -qF "$PATFIXIT_BACKUP_BIN" "$PATFIXIT_BACKUP_CRON" && grep -qxF "BASE=\"$BASE\"" "$PATFIXIT_BACKUP_BIN" && [[ $(stat -c %a "$PATFIXIT_BACKUP_BIN") == 700 ]]'
+t "nightly: off stays off"                  "$R"'deploy_many ntfy; (main backup --schedule off) && [[ ! -e $PATFIXIT_BACKUP_CRON && ! -e $PATFIXIT_BACKUP_BIN ]] && load_config && deploy_many dozzle && [[ ! -e $PATFIXIT_BACKUP_CRON ]] && (main backup --schedule) && [[ -e $PATFIXIT_BACKUP_CRON ]]'
+t "nightly: says when copies stay on this disk" 'out=$(deploy_many ntfy 2>&1); grep -q "same disk" <<< "$out"'
+t "nightly: quiet about it with a copy folder"  'BACKUP_COPY_DIR="$TMP/copies"; out=$(deploy_many ntfy 2>&1); ! grep -q "same disk" <<< "$out"'
+t "nightly: another folder's job is left alone" 'echo "BASE=\"/elsewhere\"" > "$PATFIXIT_BACKUP_BIN"; echo theirs > "$PATFIXIT_BACKUP_CRON"; deploy_many ntfy && [[ $(cat "$PATFIXIT_BACKUP_CRON") == theirs ]]'
+t "nightly: an unknown option is refused"   "$R"'! (main backup --schedul) >/dev/null 2>&1'
 
 # Two PatFixIt folders on one machine: containers have the same names in both
 t "another folder's app: deploy leaves it alone" \
